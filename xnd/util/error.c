@@ -1,4 +1,6 @@
 /* error.c */
+#include <mach/mach.h>
+#include <mach/mach_port.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -9,6 +11,7 @@
 #include "xnd/util/error.h"
 
 extern int __pthread_workqueue_setkill (int);
+extern int __pthread_kill (mach_port_t, int);
 
 static struct xnd_error_ops error_ops =
   {
@@ -88,6 +91,7 @@ void
 xnd_abort (void)
 {
   sigset_t mask;
+  mach_port_t kport = mach_thread_self ();
 
 #if DEBUG
   XND_DEBUG_PAUSE ();
@@ -105,7 +109,12 @@ xnd_abort (void)
   (void) __pthread_workqueue_setkill (1);
 
   (void) signal (SIGABRT, SIG_DFL);
-  (void) pthread_kill (pthread_self (), SIGABRT);
+
+  /* Use __pthread_kill directly, otherwise the call will go through
+     libxnd's __pthread_kill_hook. */
+  (void) __pthread_kill (kport, SIGABRT);
+
+  mach_port_deallocate (mach_task_self (), kport);
 
   /* fallback if abort failed */
   sigfillset (&mask);
