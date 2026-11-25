@@ -305,47 +305,31 @@ INTERPOSE (sigwait_hook, sigwait);
 static int
 sigsuspend_hook (const sigset_t *umask)
 {
-  int ret, ckptsig;
-  uint64_t sigcnt;
-  sigset_t mask, omask, ckptmask;
+  uint32_t sigcnt;
+  sigset_t mask, omask;
   struct thread_info *self = thread_self ();
 
   xnd_assert (self != NULL);
-  ckptsig = env_get_ckpt_signal ();
 
-  /* Ensure checkpoint signal is not in the sigsuspend mask. */
+  /* Checkpoint signal can't be masked during sigsuspend. */
   mask = *umask;
-  sigdelset (&mask, ckptsig);
+  sigdelset (&mask, env_get_ckpt_signal ());
 
-  /* Mask the checkpoint signal. This is necessary so that the check
-     after returning from sigsuspend to see if we resumed/restart after
-     a checkpoint is atomic. */
-  ckptmask = sigmask (ckptsig);
-  unsafe_enter ();
-  xpthread_sigmask (SIG_BLOCK, &ckptmask, &omask);
-  unsafe_exit ();
-
+  /* Get current user signal catch count. */
   sigcnt = READ_ONCE (self->ti_sigcnt);
   for (;;)
     {
-      ret = sigsuspend (&mask);
-      xnd_assert (ret == -1 && errno == EINTR);
-
-      /* If signal catch count increased, then a signal other than the
-         checkpoint signal was caught. Checking that self->ti_sigcnt is
-         not equal to sigcnt rather than strictly greater than sigcnt
-         allows self->ti_sigcnt to overflow with breaking sigsuspend_hook. */
+      sigsuspend (&mask);
+      /* If use signal catch count changed, a signal other than the
+         checkpoint signal was recevied, so sigsuspend_hook can return. */
       if (READ_ONCE (self->ti_sigcnt) != sigcnt)
         break;
     }
 
-  /* Restore old signal mask. This also guarantees that the checkpoint
-     signal will no longer be blocked. */
-  xpthread_sigmask (SIG_SETMASK, &omask, NULL);
+  xnd_assert (errno == EINTR);
   return -1;
 }
 INTERPOSE (sigsuspend_hook, sigsuspend);
-
 INTERPOSE (signal_hook, signal);
 INTERPOSE (sigaction_hook, sigaction);
 INTERPOSE (sigprocmask_hook, sigprocmask);
