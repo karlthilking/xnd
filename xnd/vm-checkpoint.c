@@ -1,20 +1,36 @@
-/* vm_checkpoint.c */
+/* vm-checkpoint.c */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <mach/vm_page_size.h>
+#include <mach/vm_statistics.h>
 
 #include "util/io.h"
-#include "vm_region.h"
+#include "vm-common.h"
+#include "vm-checkpoint.h"
 
+#define CKPT_ENTRY_BUF_SIZE(n) \
+  ((mach_vm_size_t) round_page ((n) * sizeof (enum xnd_ckpt_entry)))
+#define CKPT_REGION_BUF_SIZE(n) \
+  ((mach_vm_size_t) round_page ((n) * sizeof (struct xnd_vm_region)))
+
+static bool xnd_vm_region_from_restart (struct xnd_vm_region *);
+static bool xnd_vm_should_ckpt_region (struct xnd_vm_region *);
+
+static int ckpt_buf_alloc (struct xnd_vm_range *) __nonnull__ ((1));
+static int ckpt_buf_free (struct xnd_vm_range *) __nonnull__ ((1));
+static int ckpt_buf_realloc (struct xnd_vm_range *, struct xnd_vm_range *)
+  __nonnull__ ((1, 2));
+
+static struct xnd_vm_range ckpt_entry_buf;
+static struct xnd_vm_range ckpt_region_buf;
+
+/* Determine if a vm region belonged to xnd_restart_internal, and
+   should be skipped during checkpoint. */
 static bool
-vm_region_from_restart (vm_region_submap_info_data_64_t *info,
-                        mach_vm_address_t addr, mach_vm_size_t size)
+xnd_vm_region_from_restart (struct xnd_vm_region *region)
 {
-  static const struct vm_range
-  {
-    mach_vm_address_t base;
-    mach_vm_size_t size;
-  } rst_regions[] =
+  static const struct xnd_vm_range rst_ranges[] =
     {
       { XND_RESTART_TEXT_ADDR, XND_RESTART_TEXT_SIZE },
       { XND_RESTART_DATA_CONST_ADDR, XND_RESTART_DATA_CONST_SIZE },
@@ -24,148 +40,258 @@ vm_region_from_restart (vm_region_submap_info_data_64_t *info,
       { XND_RESTART_STACK_ADDR, XND_RESTART_STACK_SIZE },
     };
 
-  const struct vm_range *range = NULL;
-  const mach_vm_address_t end = addr + size;
+  const struct xnd_vm_range *range = NULL;
+  mach_vm_address_t range_end, region_end = region->addr + region->size;
 
   /* Quick check to see if the region is from xnd_restart_internal,
      but could be missed if the inheritance or behavior attributes
      were not persisted by the kernel. */
-  if (((info->inheritance == RESTART_REGION_INHERIT_FLAG)
-       && (info->behavior == RESTART_REGION_BEHAVIOR_FLAG))
-      || (info->user_tag == VM_MEMORY_RESTART_STACK))
+  if ((region->inherit == XND_RESTART_INHERIT_FLAG
+       && region->behavior == XND_RESTART_BEHAVIOR_FLAG)
+      || region->user_tag == XND_RESTART_VM_USER_TAG)
     return true;
 
-  for (size_t i = 0; i < countof (rst_regions); i++)
+  for (size_t i = 0; i < countof (rst_ranges); i++)
     {
-      range = &rst_regions[i];
-      if ((range->base <= addr) && (range->base + range->size >= end))
+      range = &rst_ranges[i];
+      range_end = range->addr + range->size;
+      if (range->addr <= region->addr && range_end >= region_end)
         return true;
     }
 
   return false;
 }
 
-/* Whether a region has modified pages. pages_dirtied only counts
-   resident dirty pages; modified pages that have been compressed or
-   swapped out are counted in pages_swapped_out instead, and must not
-   cause the region to be skipped. */
-#define REGION_MODIFIED(info) \
-  ((info)->pages_dirtied != 0 || (info)->pages_swapped_out != 0)
-
-int
-ckpt_vm_valid_region (vm_region_submap_info_data_64_t *info,
-                      mach_vm_address_t addr, mach_vm_size_t size)
+static bool
+xnd_vm_should_ckpt_region (struct xnd_vm_region *region)
 {
-  /* Skip zero page and permanent guard regions */
-  if (PAGEZERO (addr, size) || info->max_protection == VM_PROT_NONE)
-    return 0;
+  /* Region is in __PAGEZERO segment. */
+  if (__PAGEZERO_REGION (region->addr, region->size))
+    return false;
 
-  /* Skip regions from xnd_restart_internal */
-  if (vm_region_from_restart (info, addr, size))
-    return 0;
+  /* Permanent guard region */
+  if (region->max_prot == VM_PROT_NONE)
+    return false;
 
-  if (DYLD_SHARED_CACHE_REGION (addr, size))
-    return (REGION_MODIFIED (info) ? 1 : 0);
+  /* VM region is from xnd_restart_internal; Should be skipped. */
+  if (xnd_vm_region_from_restart (region))
+    return false;
 
-  switch (info->user_tag)
+  /* VM region was allocated by the checkpoint thread as a buffer
+     for checkpoint file contents; Should be skipped. */
+  if (region->user_tag == XND_CKPT_BUF_USER_TAG)
+    return false;
+
+  if (DYLD_SHARED_CACHE_REGION (region->addr, region->size))
+    /* Return true iff the region has dirty pages. If pages_swapped_out
+       is non-zero, it is possible that those pages were dirty as well. */
+    return region->pages_dirtied != 0 || region->pages_swapped_out != 0;
+
+  switch (region->user_tag)
     {
-    case VM_MEMORY_MALLOC:
-    case VM_MEMORY_MALLOC_NANO:
-    case VM_MEMORY_MALLOC_TINY:
-    case VM_MEMORY_MALLOC_SMALL:
-    case VM_MEMORY_MALLOC_MEDIUM:
-    case VM_MEMORY_MALLOC_LARGE:
-    case VM_MEMORY_MALLOC_HUGE:
-    case VM_MEMORY_MALLOC_LARGE_REUSABLE:
-    case VM_MEMORY_MALLOC_LARGE_REUSED:
-    case VM_MEMORY_MALLOC_PROB_GUARD:
-    case VM_MEMORY_STACK:
-      return 1;
-    case VM_MEMORY_DYLD:
-    case VM_MEMORY_DYLD_MALLOC:
-      if (REGION_MODIFIED (info))
-        {
-          xnd_assert (info->max_protection & VM_PROT_WRITE);
-          return 1;
-        }
-      return 0;
     case VM_MEMORY_REALLOC:
     case VM_MEMORY_GUARD:
     case VM_MEMORY_SHARED_PMAP:
     case VM_MEMORY_UNSHARED_PMAP:
-      return 0;
-    case VM_MEMORY_DYLIB:
-    case VM_MEMORY_OS_ALLOC_ONCE:
-      return 1;
+      return false;
+    case VM_MEMORY_DYLD:
+    case VM_MEMORY_DYLD_MALLOC:
+      /* Same condition as for a shared cache region. */
+      return region->pages_dirtied != 0 || region->pages_swapped_out != 0;
     case VM_MEMORY_VM_RECLAIM:
-      /* libmalloc's deferred reclaim ring. xnd_launch runs the
-         application with MallocLargeCache=0 so it should not have
-         one; a restored ring would not be registered with the kernel
-         and libmalloc would trap on its first flush. */
-      {
-        static bool warned = false;
-        if (!warned)
-          {
-            xnd_warn ("vm_reclaim region present (0x%llx-0x%llx), restart "
-                      "will likely fail (MallocLargeCache=0 not honored?)\n",
-                      addr, addr + size);
-            warned = true;
-          }
-      }
-      if (addr >= DYLD_SHARED_CACHE_END)
-        return 0;
-      return 1;
+      /* xnd_launch sets MallocLargeCache=0, so this region should
+         never be present. */
+      xnd_panic ("Encountered VM_MEMORY_VM_RECLAIM region\n");
+      unreachable ();
     default:
       break;
     }
 
-  return 1;
+  /* Return true for all other regions (thread stacks, malloc arenas,
+     dylibs, main executable etc.) */
+  return true;
 }
 
-u32
-ckpt_vm_save_regions (struct xnd_vm_region *regions)
+/* Wrapper around xnd_vm_next_region that only copies out valid regions,
+   which is determined by ckpt_vm_valid_region. */
+bool
+xnd_vm_next_ckpt_region (struct xnd_vm_map *vmm,
+                         struct xnd_vm_region *out)
 {
-  kern_return_t ret;
-  vm_region_submap_info_data_64_t info;
-  mach_msg_type_number_t count;
-  struct xnd_vm_region *rgn;
-  u32 region_count = 0;
-  mach_vm_address_t addr = 0;
-  mach_vm_size_t size = 0;
-  natural_t depth = 0;
+  bool ret = false;
+  struct xnd_vm_region region;
 
-  for (;;)
+  while (xnd_vm_next_region (vmm, &region))
     {
-      count = VM_REGION_SUBMAP_INFO_COUNT_64;
-      ret = mach_vm_region_recurse (mach_task_self (), &addr, &size, &depth,
-                                    (vm_region_recurse_info_t) &info, &count);
-
-      if (ret != KERN_SUCCESS)
-        break;
-      else if (info.is_submap)
+      if (xnd_vm_should_ckpt_region (&region))
         {
-          depth++;
-          continue;
+          ret = true;
+          memcpy (out, &region, sizeof (region));
+          break;
         }
-      else if (!ckpt_vm_valid_region (&info, addr, size))
-        {
-          addr += size;
-          continue;
-        }
-
-      rgn = regions + region_count;
-      rgn->start = (void *) addr;
-      rgn->size = (size_t) size;
-      rgn->inherit = info.inheritance;
-      rgn->prot = info.protection;
-      rgn->max_prot = info.max_protection;
-      rgn->mode = info.share_mode;
-      rgn->tag = info.user_tag;
-      rgn->pages_dirtied = info.pages_dirtied;
-
-      region_count++;
-      addr += size;
     }
 
-  return region_count;
+  return ret;
+}
+
+static int
+ckpt_buf_alloc (struct xnd_vm_range *range)
+{
+  kern_return_t kr;
+
+  /* Allocations are tagged with XND_CKPT_BUF_USER_TAG so they
+     are correctly skipped during checkpoint. */
+  kr = mach_vm_allocate (mach_task_self (), &range->addr, range->size,
+                         VM_FLAGS_ANYWHERE
+                         | VM_MAKE_TAG (XND_CKPT_BUF_USER_TAG));
+  if (kr != KERN_SUCCESS)
+    {
+      xnd_error ("mach_vm_allocate: %s\n", mach_error_string (kr));
+      return -1;
+    }
+
+  return 0;
+}
+
+static int
+ckpt_buf_realloc (struct xnd_vm_range *dst, struct xnd_vm_range *src)
+{
+  kern_return_t kr;
+
+  kr = mach_vm_reallocate (mach_task_self (), src->addr, src->size,
+                           &dst->addr, dst->size, 0,
+                           VM_REALLOCATE_DEALLOCATE_SOURCE,
+                           VM_FLAGS_ANYWHERE
+                           | VM_MAKE_TAG (XND_CKPT_BUF_USER_TAG));
+  if (kr != KERN_SUCCESS)
+    {
+      xnd_error ("mach_vm_reallocate: %s\n", mach_error_string (kr));
+      return -1;
+    }
+
+  return 0;
+}
+
+static int
+ckpt_buf_free (struct xnd_vm_range *range)
+{
+  kern_return_t kr;
+
+  kr = mach_vm_deallocate (mach_task_self (), range->addr, range->size);
+  if (kr != KERN_SUCCESS)
+    {
+      xnd_error ("mach_vm_deallocate: %s\n", mach_error_string (kr));
+      return -1;
+    }
+
+  return 0;
+}
+
+enum xnd_ckpt_entry *
+xnd_vm_entry_buf_alloc (size_t nentries)
+{
+  int ret;
+
+  ckpt_entry_buf.size = CKPT_ENTRY_BUF_SIZE (nentries);
+
+  /* ckpt_buf_alloc calls mach_vm_allocate which updates
+     ckpt_entry_buf.addr with the allocation address on success. */
+  ret = ckpt_buf_alloc (&ckpt_entry_buf);
+  if (ret != 0)
+    xnd_panic ("Failed to allocate ckpt_entry buffer\n");
+
+  return (enum xnd_ckpt_entry *) ckpt_entry_buf.addr;
+}
+
+enum xnd_ckpt_entry *
+xnd_vm_entry_buf_realloc (size_t nentries)
+{
+  int ret;
+  struct xnd_vm_range src =
+    {
+      .addr = ckpt_entry_buf.addr,
+      .size = ckpt_entry_buf.size,
+    };
+
+  /* Update ckpt_entry_buf.size with desired new size. */
+  ckpt_entry_buf.size = CKPT_ENTRY_BUF_SIZE (nentries);
+
+  /* Previous buffer should be allocated with its size strictly less
+     than or equal to the new desired buffer size. An equal size is
+     possible due to ckpt_entry_buf_size using round_page. */
+  xnd_assert (src.addr != 0 && src.size != 0);
+  xnd_assert (src.size <= ckpt_entry_buf.size);
+
+  if (src.size < ckpt_entry_buf.size)
+    {
+      ret = ckpt_buf_realloc (&ckpt_entry_buf, &src);
+      if (ret != 0)
+        xnd_panic ("Failed to reallocate ckpt_entry buffer\n");
+    }
+
+  return (enum xnd_ckpt_entry *) ckpt_entry_buf.addr;
+}
+
+void
+xnd_vm_entry_buf_free (void)
+{
+  int ret;
+
+  ret = ckpt_buf_free (&ckpt_entry_buf);
+  if (ret != 0)
+    xnd_panic ("Failed to free ckpt_entry buffer\n");
+
+  ckpt_entry_buf.addr = 0;
+  ckpt_entry_buf.size = 0;
+}
+
+struct xnd_vm_region *
+xnd_vm_region_buf_alloc (size_t nregions)
+{
+  int ret;
+
+  ckpt_region_buf.size = CKPT_REGION_BUF_SIZE (nregions);
+  ret = ckpt_buf_alloc (&ckpt_region_buf);
+  if (ret != 0)
+    xnd_panic ("Failed to allocate vm_region buffer\n");
+
+  return (struct xnd_vm_region *) ckpt_region_buf.addr;
+}
+
+struct xnd_vm_region *
+xnd_vm_region_buf_realloc (size_t nregions)
+{
+  int ret;
+  struct xnd_vm_range src =
+    {
+      .addr = ckpt_region_buf.addr,
+      .size = ckpt_region_buf.size,
+    };
+
+  ckpt_region_buf.size = CKPT_REGION_BUF_SIZE (nregions);
+
+  xnd_assert (src.addr != 0 && src.size != 0);
+  xnd_assert (src.size <= ckpt_region_buf.size);
+
+  if (src.size < ckpt_region_buf.size)
+    {
+      ret = ckpt_buf_realloc (&ckpt_region_buf, &src);
+      if (ret != 0)
+        xnd_panic ("Failed to reallocate vm_region buffer\n");
+    }
+
+  return (struct xnd_vm_region *) ckpt_region_buf.addr;
+}
+
+void
+xnd_vm_region_buf_free (void)
+{
+  int ret;
+
+  ret = ckpt_buf_free (&ckpt_region_buf);
+  if (ret != 0)
+    xnd_panic ("Failed to free vm_region buffer\n");
+
+  ckpt_region_buf.addr = 0;
+  ckpt_region_buf.size = 0;
 }

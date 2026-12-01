@@ -3,7 +3,8 @@
 #include "xnd_lib.h"
 #include "writeckpt.h"
 #include "ckptfile.h"
-#include "vm_region.h"
+#include "vm-common.h"
+#include "vm-checkpoint.h"
 #include "pac.h"
 #include "tls.h"
 #include "thread_info.h"
@@ -122,54 +123,59 @@ xnd_postrestart_late (void)
 void
 xnd_checkpoint (ucontext_t *uctx)
 {
-  static enum xnd_ckpt_entry entries[XND_CKPT_ENTRY_MAX];
-  static struct xnd_vm_region regions[XND_CKPT_VM_REGION_MAX];
-  static struct xnd_ckpt_header header;
-
   int ret;
-  u32 idx, nregions, nentries;
+  uint32_t nregions = 0, nentries = 0;
+  struct xnd_vm_map vmm;
+  struct xnd_ckpt_header header;
+  enum xnd_ckpt_entry *entry_buf;
+  struct xnd_vm_region region, *region_buf;
+  size_t entry_bufsize = 256, region_bufsize = 256;
 
+  /* Initialize checkpoint header fields. */
   uuid_copy (header.xnd_uuid, xnd_uuid);
   header.xnd_pid = xnd_pid;
   header.xnd_ppid = xnd_ppid;
   header.xnd_pgid = xnd_pgid;
   header.num_peers = num_peers;
-  header.is_root_of_tree = (u32) is_root_of_tree;
+  header.is_root_of_tree = is_root_of_tree;
 
-  nregions = ckpt_vm_save_regions (regions);
-  if (nregions > XND_CKPT_VM_REGION_MAX)
+  entry_buf = xnd_vm_entry_buf_alloc (entry_bufsize);
+  region_buf = xnd_vm_region_buf_alloc (region_bufsize);
+
+  xnd_vm_map_init (&vmm);
+  while (xnd_vm_next_ckpt_region (&vmm, &region))
     {
-      xnd_error ("max memory regions exceeded: %u\n", nregions);
-      return;
+      if (nentries >= entry_bufsize)
+        {
+          entry_bufsize *= 2;
+          entry_buf = xnd_vm_entry_buf_realloc (entry_bufsize);
+        }
+      if (nregions >= region_bufsize)
+        {
+          region_bufsize *= 2;
+          region_buf = xnd_vm_region_buf_realloc (region_bufsize);
+        }
+      *(entry_buf + nentries++) = XND_VM_REGION_ENTRY;
+      *(region_buf + nregions++) = region;
     }
-  else if (nregions == 0)
+
+  if (nentries >= entry_bufsize)
     {
-      xnd_error ("ckpt_vm_save_regions saved 0 regions\n");
-      return;
+      entry_bufsize = nentries + 1;
+      entry_buf = xnd_vm_entry_buf_realloc (entry_bufsize);
     }
-
-  idx = 0;
-  while (idx < nregions)
-    entries[idx++] = XND_VM_REGION_ENTRY;
-
-  entries[idx++] = XND_UCONTEXT_ENTRY;
-  nentries = idx;
+  *(entry_buf + nentries++) = XND_UCONTEXT_ENTRY;
 
   header.entry_count = nentries;
   header.region_count = nregions;
 
-  /*
-   * xnd_ckptfile_write_header will write the remaining fields
-   * of the checkpoint header that were not filled in here.
-   */
   xnd_ckptfile_write_header (&header);
-  ret = write_ckpt (&header, entries, regions, uctx);
+  ret = write_ckpt (&header, entry_buf, region_buf, uctx);
   if (ret != 0)
-    xnd_error ("failed to write checkpoint file\n");
+    xnd_error ("Failed to write checkpoint file\n");
 
-  bzero (&entries, sizeof (entries));
-  bzero (&regions, sizeof (regions));
-  bzero (&header, sizeof (header));
+  xnd_vm_entry_buf_free ();
+  xnd_vm_region_buf_free ();
 }
 
 void

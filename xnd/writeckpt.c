@@ -1,13 +1,4 @@
 /* writeckpt.c */
-#include "xnd/xnd.h"
-#include "writeckpt.h"
-#include "ckptfile.h"
-#include "vm_region.h"
-#include "util/io.h"
-#include "util/env.h"
-#include "util/log.h"
-#include "util/compress.h"
-
 #include <ucontext.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -16,165 +7,170 @@
 #include <string.h>
 #include <errno.h>
 
-/* A page has been modified if it is resident and dirty, or if it was
-   modified and has since been compressed or swapped out: the kernel
-   only reports VM_PAGE_QUERY_PAGE_DIRTY for resident pages, so a
-   modified page that is paged out at checkpoint time would otherwise
-   be lost (zero-filled in malloc regions, or left with the restart
-   process's contents in shared cache regions). */
-#define VM_PAGE_MODIFIED(disp) \
-  (((disp) & (VM_PAGE_QUERY_PAGE_DIRTY | VM_PAGE_QUERY_PAGE_PAGED_OUT)) != 0)
+#include "xnd/xnd.h"
+#include "writeckpt.h"
+#include "ckptfile.h"
+#include "vm-common.h"
+#include "util/io.h"
+#include "util/env.h"
+#include "util/log.h"
+#include "util/compress.h"
+#include "common/xunistd.h"
+
+/* Consider page as modified if it is resident and dirty, or if the
+   page was swapped out (possibly modified, but kernel won't set
+   VM_PAGE_QUERY_PAGE_DIRTY because the page is not resident). */
+#define VM_PAGE_MODIFIED(x) \
+  (((x) & VM_PAGE_QUERY_PAGE_DIRTY) != 0 \
+   || ((x) & VM_PAGE_QUERY_PAGE_PAGED_OUT) != 0)
+
+static inline int write_vm_page (int, struct xnd_vm_page *);
+static int write_vm_region_dirty (int, struct xnd_vm_region *);
+static int write_vm_region_all_pages (int, struct xnd_vm_region *);
 
 extern uint64_t xnd_epoch;
 extern uint32_t xnd_pid;
 
+/* Serialize xnd_vm_page struct and page contents to checkpoint file. */
 static inline int
-write_vm_page (int fd, struct xnd_vm_region *region, struct xnd_vm_page *page)
+write_vm_page (int fd, struct xnd_vm_page *page)
 {
-  void *addr;
+  int ret = 0;
   ssize_t bytes;
 
   bytes = writeall (fd, page, sizeof (*page));
   if (bytes != sizeof (*page))
-    return -1;
-
-  addr = region->start + page->offset;
-  bytes = writeall (fd, addr, VM_PAGE_SIZE);
-  if (bytes != VM_PAGE_SIZE)
     {
-      xnd_error ("Failed to write vm page: %s\n",
-                 vm_page_string (region, page));
-      return -1;
+      ret = -1;
+      goto out;
     }
 
-  return 0;
+  bytes = writeall (fd, (void *) page->addr, VM_PAGE_SIZE);
+  if (bytes != VM_PAGE_SIZE)
+    ret = -1;
+
+ out:
+  if (ret != 0)
+    XND_VM_ERROR ("Failed to write page\n", page);
+
+  return ret;
 }
 
+/* Serialize xnd_vm_region struct and vm page contents for pages
+   within the region that have been modified. Pages that have not
+   been modified are not saved. */
 static int
 write_vm_region_dirty (int fd, struct xnd_vm_region *region)
 {
+  int *vec;
   kern_return_t kr;
-  uint dirty, paged_out;
   ssize_t bytes;
-  size_t vec_len, idx;
-  mach_vm_size_t size;
-  mach_vm_address_t addr;
+  size_t vec_len;
+  struct xnd_vm_page page;
+  unsigned int npages, nsaved, pages_dirty = 0, pages_paged_out = 0;
 
-  addr = (mach_vm_address_t) region->start;
-  size = (mach_vm_size_t) region->size;
-
-  if (region->prot == (VM_PROT_READ | VM_PROT_EXECUTE))
-    {
-      xnd_warn ("Dirty page region is executable: %s\n",
-                vm_region_string (region));
-    }
+  if ((region->prot & VM_PROT_EXECUTE) != 0)
+    XND_VM_ERROR ("Region is executable", region);
 
   xnd_assert ((region->size % VM_PAGE_SIZE) == 0);
-  vec_len = region->size / VM_PAGE_SIZE;
-  int vec[vec_len];
 
-  kr = mach_vm_page_range_query (mach_task_self (), addr, size,
-                                 (mach_vm_address_t) vec,
+  /* Allocate buffer large enough to query every page in the
+     current VM region. */
+  vec_len = region->size / VM_PAGE_SIZE;
+  vec = alloca (vec_len * sizeof (int));
+
+  kr = mach_vm_page_range_query (mach_task_self (), region->addr,
+                                 region->size, (mach_vm_address_t) vec,
                                  (mach_vm_size_t *) &vec_len);
   if (kr != KERN_SUCCESS)
     {
+      /* mach_vm_page_range_query failed */
       xnd_error ("mach_vm_page_range_query: %s\n", mach_error_string (kr));
       return -1;
     }
 
   xnd_assert (vec_len == region->size / VM_PAGE_SIZE);
-  for (idx = 0, dirty = 0, paged_out = 0; idx < vec_len; idx++)
+  for (size_t i = 0; i < vec_len; i++)
     {
-      if (VM_PAGE_MODIFIED (vec[idx]))
-        dirty++;
-      if ((vec[idx] & VM_PAGE_QUERY_PAGE_PAGED_OUT) != 0)
-        paged_out++;
+      if ((vec[i] & VM_PAGE_QUERY_PAGE_DIRTY) != 0)
+        pages_dirty++;
+      if ((vec[i] & VM_PAGE_QUERY_PAGE_PAGED_OUT) != 0)
+        pages_paged_out++;
     }
 
-  if (paged_out != 0)
-    xnd_log_printf ("region %p (%zu bytes): %u paged out page(s) saved\n",
-                    region->start, region->size, paged_out);
+  region->pages_dirtied = pages_dirty;
+  region->pages_swapped_out = pages_paged_out;
 
-  region->pages_dirtied = dirty;
   bytes = writeall (fd, region, sizeof (*region));
   if (bytes != sizeof (*region))
     return -1;
 
-  struct xnd_vm_page pages[dirty], *pg = pages;
-  for (idx = 0; idx < vec_len; idx++)
+  /* Save all dirty or swapped out pages. */
+  nsaved = 0;
+  npages = pages_dirty + pages_paged_out;
+  for (size_t i = 0; i < vec_len && nsaved < npages; i++)
     {
-      if (pg >= pages + dirty)
+      if (VM_PAGE_MODIFIED (vec[i]))
         {
-          xnd_assert (idx >= dirty);
-          break;
-        }
-      if (VM_PAGE_MODIFIED (vec[idx]))
-        {
-          pg->offset = idx * VM_PAGE_SIZE;
-          if (write_vm_page (fd, region, pg) != 0)
+          nsaved++;
+          page.offset = i * VM_PAGE_SIZE;
+          page.addr = region->addr + page.offset;
+          if (write_vm_page (fd, &page) != 0)
             return -1;
-          pg++;
         }
     }
 
-  xnd_assert (pg == pages + dirty);
+  xnd_assert (nsaved == npages);
   return 0;
 }
 
-/*
- * write_vm_region_all_pages:
- *  Attempt to write region contents one page at a time.
- */
+/* Attempt to write the contents of each page within the given
+   memory region to the checkpoint file. */
 static int
 write_vm_region_all_pages (int fd, struct xnd_vm_region *region)
 {
-  int p;
-  off_t ret, seek;
+  off_t seek;
+  char *addr;
   ssize_t bytes;
+  size_t npages = region->size / VM_PAGE_SIZE;
 
-  seek = lseek (fd, 0, SEEK_CUR);
-  xnd_assert (seek != -1);
-
-  for (p = 0; p < region->size / VM_PAGE_SIZE; p++)
+  seek = xlseek (fd, 0, SEEK_CUR);
+  for (size_t p = 0; p < npages; p++)
     {
-      char *addr = (char *) region->start + p * VM_PAGE_SIZE;
+      addr = (char *) region->addr + p * VM_PAGE_SIZE;
       bytes = writeall (fd, addr, VM_PAGE_SIZE);
       if (bytes != VM_PAGE_SIZE)
         {
-          /*
-			 * If the failed write was a partial write, seek
-			 * backwards to the old file offset so the partial
-			 * write can be ignored.
-			 */
+          /* If the failed write was a partial write, seek back to the
+             old file offset so the partial write can be ignored. */
           if (bytes != 0)
-            {
-              ret = lseek (fd, seek - bytes, SEEK_SET);
-              xnd_assert (ret != -1);
-            }
-          break;
+            xlseek (fd, seek - bytes, SEEK_SET);
+
+          /* Return the number of pages that were written. */
+          return p;
         }
       seek += VM_PAGE_SIZE;
     }
 
-  return p;
+  /* All pages were written successfully. */
+  return npages;
 }
 
 int
 write_vm_region (int fd, struct xnd_vm_region *region)
 {
-  off_t before, after;
-  int pages;
   ssize_t bytes;
-  bool read_protect;
+  off_t before, after;
+  int npages, ret = 0;
+  const mach_vm_size_t region_size = region->size;
 
-  /*
-	 * Only save dirty pages for shared cache regions and malloc
-	 * arenas if the optimization reduces checkpoint file size.
-	 */
-  if (ONLY_SAVE_DIRTY_PAGES (region))
+  if (DIRTY_PAGE_ONLY_P (region))
     {
-      const size_t cost =
-          region->pages_dirtied * (sizeof (struct xnd_vm_page) + VM_PAGE_SIZE);
+      /* Save only dirty pages for the current memory region if
+         the size that would be used to save dirty pages is less than
+         size required to save the entire region. */
+      size_t cost = (region->pages_dirtied + region->pages_swapped_out)
+        * (sizeof (struct xnd_vm_page) + VM_PAGE_SIZE);
       if (cost < region->size + sizeof (*region))
         {
           region->dirty_only = true;
@@ -183,80 +179,72 @@ write_vm_region (int fd, struct xnd_vm_region *region)
       region->dirty_only = false;
     }
 
-  /*
-	 * Save current position to manipulate region fields later
-	 * on if necessary
-	 */
-  before = lseek (fd, 0, SEEK_CUR);
-  xnd_assert (before != -1);
+  /* Save the current file position in order to correct serialized
+     xnd_vm_region if necessary. */
+  before = xlseek (fd, 0, SEEK_CUR);
 
+  /* Serialize xnd_vm_region struct. */
   bytes = writeall (fd, region, sizeof (*region));
   if (bytes != sizeof (*region))
     {
-      xnd_error ("Failed to write region info\n");
+      XND_VM_ERROR ("Failed to write xnd_vm_region", region);
       return -1;
     }
 
-  /*
-	 * Obtain read permissions for region if not currently readable.
-	 */
-  read_protect = ((region->prot & VM_PROT_READ) == 0);
-  if (read_protect)
+  /* Make the region readable if necessary. */
+  if ((region->prot & VM_PROT_READ) == 0)
     {
       vm_prot_t prot = region->prot | VM_PROT_READ;
-      if (ckpt_vm_protect (region, false, prot) != 0)
-        {
-          xnd_error ("Failed to read protect region: %s\n",
-                     vm_region_string (region));
-          return -1;
-        }
+      if (xnd_vm_region_protect (region, false, prot) != 0)
+        return -1;
     }
 
-  pages = write_vm_region_all_pages (fd, region);
-  if (pages == region->size / VM_PAGE_SIZE)
+  npages = write_vm_region_all_pages (fd, region);
+  if (npages == region->size / VM_PAGE_SIZE)
+    /* All pages were written successfully. */
     goto out;
 
-  /*
-	 * If only some pages could be written successfully, correct
-	 * the region's size to reflect how many bytes could be written.
-	 *
-	 * Restore old file offset and rewrite region structure to
-	 * reflect the dynamic adjustment for failed/partial page writes.
-	 */
-  after = lseek (fd, 0, SEEK_CUR);
-  xnd_assert (after != -1);
+  /* If some pages could not be written successfully, correct the
+     serialized xnd_vm_region's size to reflect how many bytes could
+     be written by write_vm_region_all_pages. Save current file
+     position and seek to position where the xnd_vm_region struct
+     was written. */
+  after = xlseek (fd, 0, SEEK_CUR);
   if (lseek (fd, before, SEEK_SET) < 0)
     {
       xnd_perror ("lseek");
-      return -1;
+      ret = -1;
+      goto out;
     }
 
-  region->size = pages * VM_PAGE_SIZE;
+  region->size = npages * VM_PAGE_SIZE;
   bytes = writeall (fd, region, sizeof (*region));
   if (bytes != sizeof (*region))
     {
-      xnd_error ("Failed to update region size: %s\n",
-                 vm_region_string (region));
-      return -1;
+      XND_VM_ERROR ("Failed to update vm region size", region);
+      ret = -1;
+      goto out;
     }
 
+  /* Restore file position past the last page that was written
+     by write_vm_region_all_pages. */
   if (lseek (fd, after, SEEK_SET) < 0)
     {
       xnd_perror ("lseek");
-      return -1;
+      ret = -1;
     }
 
 out:
-  if (read_protect)
+  /* Restore old memory protections if the region was not
+     originally readable. */
+  if ((region->prot & VM_PROT_READ) == 0)
     {
-      if (ckpt_vm_protect (region, false, region->prot) != 0)
-        {
-          xnd_warn ("Failed to restore vm protection: %s\n",
-                    vm_region_string (region));
-        }
+      region->size = region_size;
+      if (xnd_vm_region_protect (region, false, region->prot) != 0)
+        XND_VM_ERROR ("Failed to restore vm protection", region);
     }
 
-  return 0;
+  return ret;
 }
 
 int
@@ -301,7 +289,7 @@ write_ckpt (struct xnd_ckpt_header *header, enum xnd_ckpt_entry *entries,
       goto bad;
     }
 
-  for (u32 i = 0; i < header->entry_count; i++)
+  for (uint32_t i = 0; i < header->entry_count; i++)
     {
       bytes = writeall (fd, &entries[i], sizeof (entries[i]));
       if (bytes != sizeof (entries[i]))
@@ -312,8 +300,7 @@ write_ckpt (struct xnd_ckpt_header *header, enum xnd_ckpt_entry *entries,
         case XND_VM_REGION_ENTRY:
           if (write_vm_region (fd, region) != 0)
             {
-              xnd_error ("Failed to write region: %s\n",
-                         vm_region_string (region));
+              XND_VM_ERROR ("Failed to write vm region", region);
               goto bad;
             }
           region++;
@@ -321,7 +308,7 @@ write_ckpt (struct xnd_ckpt_header *header, enum xnd_ckpt_entry *entries,
         case XND_UCONTEXT_ENTRY:
           if (write_context (fd, uctx) != 0)
             {
-              xnd_error ("Failed to write ucontext\n");
+              xnd_error ("Failed to write user context\n");
               goto bad;
             }
           break;
@@ -331,11 +318,10 @@ write_ckpt (struct xnd_ckpt_header *header, enum xnd_ckpt_entry *entries,
         }
     }
 
+  /* Compress checkpoint file if the option was specified. */
   if (use_zlib)
-    {
-      if (xnd_compress_ckpt (dirfd, ckptfile) != 0)
-        goto bad;
-    }
+    if (xnd_compress_ckpt (dirfd, ckptfile) != 0)
+      goto bad;
 
   close (dirfd);
   close (fd);
