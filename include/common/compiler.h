@@ -128,8 +128,8 @@
 
 #define __section(x) __attribute__ ((__section__ (x)))
 
-#ifndef noinline
-# define noinline __attribute__ ((noinline))
+#ifndef __noinline
+# define __noinline __attribute__ ((__noinline__))
 #endif
 
 #ifndef __always_inline
