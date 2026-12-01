@@ -546,13 +546,13 @@ macho_segments_init (struct macho_segments *segments, const char *path)
   while ((offset += lc->cmdsize) < mh->sizeofcmds);
 
   if (text == NULL)
-    panic ("%s: Not __TEXT segment found\n", path);
+    panic ("%s: No __TEXT segment found\n", path);
   if (data_const == NULL)
-    panic ("%s: Not __DATA_CONST segment found\n", path);
+    panic ("%s: No __DATA_CONST segment found\n", path);
   if (data == NULL)
-    panic ("%s: Not __DATA segment found\n", path);
+    panic ("%s: No __DATA segment found\n", path);
   if (linkedit == NULL)
-    panic ("%s: Not __LINKEDIT segment found\n", path);
+    panic ("%s: No __LINKEDIT segment found\n", path);
 
   memcpy (&segments->mh, mh, sizeof (*mh));
   memcpy (&segments->text, text, sizeof (*text));
