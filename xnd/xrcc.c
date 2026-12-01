@@ -31,21 +31,17 @@
     - XND_RESTART_DYLD_ADDR + XND_RESTART_DYLD_SIZE
     - XND_RESTART_STACK_ADDR + XND_RESTART_STACK_SIZE
 
-   linker flags (4, or 5 with USE_LD_CLASSIC):
+   linker flags (5, or 6 with USE_LD_CLASSIC):
     - -Wl,-segaddr,__TEXT,<text-address>
     - -Wl,-segaddr,__DATA_CONST,<data-const-address>
     - -Wl,-segaddr,__DATA,<data-address>
     - -Wl,-segaddr,__LINKEDIT,<linkedit-address>
+    - -Wl,-no_fixup_chains
     - -Wl,-ld_classic
 
    The #define's are written to the file given with -MF <file>, or to
    stdout if -MF is not given.
  */
-
-#include "common/compiler.h"
-#include "common/xalloc.h"
-#include "common/xunistd.h"
-#include "common/byte_order.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -62,6 +58,11 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+#include "common/compiler.h"
+#include "common/xalloc.h"
+#include "common/xunistd.h"
+#include "common/byte_order.h"
 
 #define XRCC "xrcc"
 
@@ -110,9 +111,9 @@
 # define USE_LD_CLASSIC 0
 #endif
 #if USE_LD_CLASSIC
-# define NLDFLAGS 5
+# define NLDFLAGS 6
 #else
-# define NLDFLAGS 4
+# define NLDFLAGS 5
 #endif
 
 struct restart_params
@@ -185,10 +186,15 @@ static void restart_params_init (struct restart_params *,
                                  struct macho_segments *);
 static void restart_params_free (struct restart_params *);
 
+static void macho_mmap (const char *, void **, size_t *);
+static bool macho_has_load_command (const char *, uint32_t);
 static void macho_segments_init (struct macho_segments *, const char *);
 static int subprocess_run (char *const *);
 
 static void xrcompile (struct argvec *);
+
+static inline int segment_check (const struct segment_command_64 *,
+                                 uint64_t, uint64_t);
 static void xrverify (const char *, const struct restart_params *);
 
 static void usage (void);
@@ -356,7 +362,7 @@ restart_params_init (struct restart_params *params,
         params->ldflags[lcnt++] = __flag;                       \
       }                                                         \
   } while (0)
-    
+
 #define set_segsize_param(field, size)                          \
   do {                                                          \
     char *__flag;                                               \
@@ -376,15 +382,15 @@ restart_params_init (struct restart_params *params,
   /* 3. __DATA_CONST address */
   addr += size;
   set_segaddr_param (data_const_addr, addr, "__DATA_CONST");
-  
+
   /* 4. __DATA_CONST size */
   size = round_page (segments->data_const.vmsize);
   set_segsize_param (data_const_size, size);
-  
+
   /* 5. __DATA address */
   addr += size;
   set_segaddr_param (data_addr, addr, "__DATA");
-  
+
   /* 6. __DATA size */
   size = round_page (segments->data.vmsize);
   set_segsize_param (data_size, size);
@@ -413,14 +419,19 @@ restart_params_init (struct restart_params *params,
   size = round_page (XND_RESTART_STACK_SIZE);
   set_segsize_param (stack_size, size);
 
-  /* final ldflag to make sure -Wl,-segaddr is recognized by the
+  /* Add -Wl,-no_fixup_chains to linker flags. */
+  params->ldflags[lcnt++] = xstrdup ("-Wl,-no_fixup_chains");
+
+  /* Final ldflag to make sure -Wl,-segaddr is recognized by the
      linker if we are on a newer version */
 #if USE_LD_CLASSIC
   params->ldflags[lcnt++] = xstrdup ("-Wl,-ld_classic");
 #endif
-  if (lcnt != NLDFLAGS || dcnt != NDEFS)
-    panic ("unexpected number of flags (ldflags: %zu, #define's: %zu)\n",
-           lcnt, dcnt);
+
+  if (lcnt != NLDFLAGS)
+    panic ("Unexpected number of ld flags: %zu\n", lcnt);
+  if (dcnt != NDEFS)
+    panic ("Unexpected number of #define's: %zu\n", dcnt);
 
 #undef set_segaddr_param
 #undef set_segsize_param
@@ -433,6 +444,56 @@ restart_params_free (struct restart_params *params)
     free (params->defs[i]);
   for (size_t i = 0; i < NLDFLAGS; i++)
     free (params->ldflags[i]);
+}
+
+static void
+macho_mmap (const char *path, void **addr, size_t *size)
+{
+  int fd;
+  void *mem;
+  size_t len;
+  struct stat st;
+
+  fd = xopen (path, O_RDONLY);
+  xfstat (fd, &st);
+
+  len = round_page (st.st_size);
+  mem = xmmap (NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+  xclose (fd);
+
+  /* Store address and size of mmap'd mach-o file. */
+  *addr = mem;
+  *size = len;
+}
+
+static bool
+macho_has_load_command (const char *path, uint32_t cmd)
+{
+  void *addr;
+  size_t len;
+  struct mach_header_64 *mh;
+  struct load_command *lc;
+  bool found = false;
+  uintptr_t start, offset = 0;
+
+  macho_mmap (path, &addr, &len);
+  mh = (struct mach_header_64 *) addr;
+  assert (mh->magic == MH_MAGIC_64);
+
+  start = (uintptr_t) addr + sizeof (*mh);
+  do
+    {
+      lc = (struct load_command *) (start + offset);
+      if (lc->cmd == cmd)
+        {
+          found = true;
+          break;
+        }
+    }
+  while ((offset += lc->cmdsize) < mh->sizeofcmds);
+
+  xmunmap (addr, len);
+  return found;
 }
 
 static void
@@ -449,36 +510,26 @@ macho_segments_init (struct macho_segments *segments, const char *path)
   struct segment_command_64 *data = NULL;
   struct segment_command_64 *linkedit = NULL;
 
-  {
-    int fd;
-    struct stat st;
-
-    fd = xopen (path, O_RDONLY);
-    xfstat (fd, &st);
-    
-    len = round_page (st.st_size);
-    addr = xmmap (NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
-    xclose (fd);
-  }
-
+  macho_mmap (path, &addr, &len);
   mh = (struct mach_header_64 *) addr;
-  /* mach header should be 64-bit and should not be in big endian
-     byte order */
+
+  /* The executable's Mach header should indicate that it was compiled
+     for a 64-bit, little-endian architecture. */
+  if (mh->magic != MH_MAGIC_64 && mh->magic != MH_CIGAM_64)
+    panic ("%s: Not a 64-bit Mach-O executable\n", path);
   if (mh->magic != MH_MAGIC_64)
-    panic ("%s: not a 64-bit Mach-O executable\n", path);
+    panic ("%s: Not a little-endian Mach-O executable\n", path);
 
   /* load command start after mach header */
   base = (uintptr_t) addr + sizeof (struct mach_header_64);
   do
     {
       lc = (struct load_command *) (base + offset);
-      if (lc->cmdsize == 0 || offset + lc->cmdsize > mh->sizeofcmds)
-        panic ("%s: malformed load command at offset %zu\n",
-               path, (size_t) offset);
-      /* skip all load commands besides segments, which must be
-         64-bit */
+      assert (lc->cmdsize != 0 && offset + lc->cmdsize <= mh->sizeofcmds);
+
+      /* Mach-O segment load command should be LC_SEGMENT_64 (64-bit). */
       if (lc->cmd == LC_SEGMENT)
-        panic ("%s: unexpected LC_SEGMENT\n", path);
+        panic ("%s: Got LC_SEGMENT, expected LC_SEGMENT_64\n", path);
       if (lc->cmd != LC_SEGMENT_64)
         continue;
 
@@ -494,9 +545,14 @@ macho_segments_init (struct macho_segments *segments, const char *path)
     }
   while ((offset += lc->cmdsize) < mh->sizeofcmds);
 
-  if (text == NULL || data_const == NULL
-      || data == NULL || linkedit == NULL)
-    panic ("failed to find all segments in %s\n", path);
+  if (text == NULL)
+    panic ("%s: Not __TEXT segment found\n", path);
+  if (data_const == NULL)
+    panic ("%s: Not __DATA_CONST segment found\n", path);
+  if (data == NULL)
+    panic ("%s: Not __DATA segment found\n", path);
+  if (linkedit == NULL)
+    panic ("%s: Not __LINKEDIT segment found\n", path);
 
   memcpy (&segments->mh, mh, sizeof (*mh));
   memcpy (&segments->text, text, sizeof (*text));
@@ -567,43 +623,80 @@ xrcompile (struct argvec *options)
   free (args);
 }
 
+static inline int
+segment_check (const struct segment_command_64 *seg,
+               uint64_t vmaddr_exp, uint64_t vmsize_exp)
+{
+  int ret = 0;
+  uint64_t vmaddr = seg->vmaddr, vmsize = round_page (seg->vmsize);
+
+#define segment_error(field, val, exp)                            \
+  ((void)                                                         \
+    ({                                                            \
+      const char *__fmt = "%s: %s %s 0x%llX, expected 0x%llX\n";  \
+      dprintf (2, __fmt, XRCC, seg->segname, field, val, exp);    \
+    }))
+
+  if (vmaddr != vmaddr_exp)
+    ret = 1, segment_error ("vmaddr", vmaddr, vmaddr_exp);
+  if (vmsize != vmsize_exp)
+    ret = 1, segment_error ("vmsize", vmsize, vmsize_exp);
+
+#undef segment_error
+
+  return ret;
+}
+
 /* Verify that each segment of the final executable is at the address
    and has the (page-rounded) size advertised in the #define's, which
    were measured from the probe build */
 static void
 xrverify (const char *path, const struct restart_params *params)
 {
-  bool ok = true;
+  uint64_t vmaddr, vmsize;
   struct macho_segments segments = {0};
+  const char *failed_segment = NULL;
 
+  /* Obtain Mach-O segment information from executable (path). */
   macho_segments_init (&segments, path);
 
-#define verify_segment(seg, field)                                      \
-  do {                                                                  \
-    const struct segment_command_64 *__s = &segments.seg;               \
-    const uint64_t __size = round_page (__s->vmsize);                   \
-    if (__s->vmaddr != params->field##_addr                             \
-        || __size != params->field##_size)                              \
-      {                                                                 \
-        dprintf (2, "%s: %s: expected 0x%llX-0x%llX, "                  \
-                 "got 0x%llX-0x%llX\n", XRCC, __s->segname,             \
-                 params->field##_addr,                                  \
-                 params->field##_addr + params->field##_size,           \
-                 __s->vmaddr, __s->vmaddr + __size);                    \
-        ok = false;                                                     \
-      }                                                                 \
-  } while (0)
+  /* Check __TEXT address and size */
+  vmaddr = params->text_addr, vmsize = params->text_size;
+  if (segment_check (&segments.text, vmaddr, vmsize) != 0)
+    {
+      failed_segment = "__TEXT";
+      goto fail;
+    }
 
-  verify_segment (text, text);
-  verify_segment (data_const, data_const);
-  verify_segment (data, data);
-  verify_segment (linkedit, linkedit);
-#undef verify_segment
+  /* Check __DATA_CONST address and size */
+  vmaddr = params->data_const_addr, vmsize = params->data_const_size;
+  if (segment_check (&segments.data_const, vmaddr, vmsize) != 0)
+    {
+      failed_segment = "__DATA_CONST";
+      goto fail;
+    }
 
-  if (!ok)
+  /* Check __DATA address and size */
+  vmaddr = params->data_addr, vmsize = params->data_size;
+  if (segment_check (&segments.data, vmaddr, vmsize) != 0)
+    {
+      failed_segment = "__DATA";
+      goto fail;
+    }
+
+  /* Check __LINKEDIT address and size */
+  vmaddr = params->linkedit_addr, vmsize = params->linkedit_size;
+  if (segment_check (&segments.linkedit, vmaddr, vmsize) != 0)
+    {
+      failed_segment = "__LINKEDIT";
+      goto fail;
+    }
+
+ fail:
+  if (failed_segment != NULL)
     {
       xunlink (path);
-      panic ("%s: segment layout differs from probe build\n", path);
+      panic ("%s: %s segment check failed\n", path, failed_segment);
     }
 }
 
@@ -683,16 +776,22 @@ main (int argc, char *argv[])
   argvec_init (&cc_args, len);
 
   argvec_concat (&cc_args, &cflags);
-  argvec_emplace (&cc_args, (const char *const *)empty_defs, NDEFS);
+  argvec_push (&cc_args, "-Wl,-no_fixup_chains");
+  argvec_emplace (&cc_args, (const char *const *) empty_defs, NDEFS);
   argvec_concat (&cc_args, &srcs);
   argvec_pushn (&cc_args, 2, "-o", probe);
 
   xrcompile (&cc_args);
   argvec_free (&cc_args);
 
-  /* obtain segment sizes from LC_SEGMENT_64 load command in the probe
-     executable and remove it */
+  /* Obtain segment sizes from LC_SEGMENT_64 load command in the probe
+     executable and remove it. */
   macho_segments_init (&segments, probe);
+
+  /* Ensure -Wl,-no_fixup_chains had the intended effect. */
+  if (macho_has_load_command (probe, LC_DYLD_CHAINED_FIXUPS))
+    panic ("%s: Linker output LC_DYLD_CHAINED_FIXUPS\n", probe);
+
   xunlink (probe);
 
   /* clang also emits <probe>.dSYM when compiling with -g */
@@ -713,8 +812,8 @@ main (int argc, char *argv[])
   /* build final compilation flags
      [cflags] [#define's] [ldflags] [sources] -o file */
   argvec_concat (&cc_args, &cflags);
-  argvec_emplace (&cc_args, (const char *const *)params.defs, NDEFS);
-  argvec_emplace (&cc_args, (const char *const *)params.ldflags, NLDFLAGS);
+  argvec_emplace (&cc_args, (const char *const *) params.defs, NDEFS);
+  argvec_emplace (&cc_args, (const char *const *) params.ldflags, NLDFLAGS);
   argvec_concat (&cc_args, &srcs);
   argvec_pushn (&cc_args, 2, "-o", path);
 
@@ -726,6 +825,10 @@ main (int argc, char *argv[])
   /* the final executable must have exactly the layout the #define's
      describe, otherwise other modules would act on a wrong layout */
   xrverify (path, &params);
+
+  /* Ensure the executable does not have LC_DYLD_CHAINED_FIXUPS. */
+  if (macho_has_load_command (path, LC_DYLD_CHAINED_FIXUPS))
+    panic ("%s: Linker output LC_DYLD_CHAINED_FIXUPS\n", path);
 
   /* write #define's (used when compiling other objects interested in
      xnd_restart_internal's segment locations) */
