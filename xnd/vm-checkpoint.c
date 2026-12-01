@@ -14,6 +14,7 @@
 #define CKPT_REGION_BUF_SIZE(n) \
   ((mach_vm_size_t) round_page ((n) * sizeof (struct xnd_vm_region)))
 
+static bool xnd_vm_region_is_ckpt_buf (struct xnd_vm_region *);
 static bool xnd_vm_region_from_restart (struct xnd_vm_region *);
 static bool xnd_vm_should_ckpt_region (struct xnd_vm_region *);
 
@@ -24,6 +25,28 @@ static int ckpt_buf_realloc (struct xnd_vm_range *, struct xnd_vm_range *)
 
 static struct xnd_vm_range ckpt_entry_buf;
 static struct xnd_vm_range ckpt_region_buf;
+
+/* Return true if the vm region is the allocation used for
+   ckpt_entry_buf or ckpt_region_buf. The checkpoint buffers are
+   allocated with user_tag = XND_VM_USER_TAG. */
+static bool
+xnd_vm_region_is_ckpt_buf (struct xnd_vm_region *region)
+{
+  if (region->user_tag == XND_VM_USER_TAG)
+    {
+      /* Return true if region is within the address range of
+         ckpt_entry_buf or ckpt_region_buf. */
+      mach_vm_address_t region_end = region->addr + region->size;
+      if (region->addr >= ckpt_entry_buf.addr
+          && region_end <= ckpt_entry_buf.addr + ckpt_entry_buf.size)
+        return true;
+      if (region->addr >= ckpt_region_buf.addr
+          && region_end <= ckpt_region_buf.addr + ckpt_region_buf.size)
+        return true;
+    }
+
+  return false;
+}
 
 /* Determine if a vm region belonged to xnd_restart_internal, and
    should be skipped during checkpoint. */
@@ -37,19 +60,28 @@ xnd_vm_region_from_restart (struct xnd_vm_region *region)
       { XND_RESTART_DATA_ADDR, XND_RESTART_DATA_SIZE },
       { XND_RESTART_LINKEDIT_ADDR, XND_RESTART_LINKEDIT_SIZE },
       { XND_RESTART_DYLD_ADDR, XND_RESTART_DYLD_SIZE },
-      { XND_RESTART_STACK_ADDR, XND_RESTART_STACK_SIZE },
     };
 
   const struct xnd_vm_range *range = NULL;
   mach_vm_address_t range_end, region_end = region->addr + region->size;
 
-  /* Quick check to see if the region is from xnd_restart_internal,
+  /* Check to see if the region is from xnd_restart_internal,
      but could be missed if the inheritance or behavior attributes
      were not persisted by the kernel. */
-  if ((region->inherit == XND_RESTART_INHERIT_FLAG
-       && region->behavior == XND_RESTART_BEHAVIOR_FLAG)
-      || region->user_tag == XND_RESTART_VM_USER_TAG)
+  if (region->inherit == XND_RESTART_INHERIT_FLAG
+      && region->behavior == XND_RESTART_BEHAVIOR_FLAG)
     return true;
+
+  /* Check if the vm region is the temporary stack used by
+     xnd_restart_internal. */
+  if (region->addr >= XND_RESTART_STACK_ADDR
+      && region_end <= XND_RESTART_STACK_ADDR + XND_RESTART_STACK_SIZE)
+    {
+      /* The region's user tag should always be XND_VM_USER_TAG
+         unless the kernel modified the user tag. */
+      xnd_assert (region->user_tag == XND_VM_USER_TAG);
+      return true;
+    }
 
   for (size_t i = 0; i < countof (rst_ranges); i++)
     {
@@ -79,7 +111,7 @@ xnd_vm_should_ckpt_region (struct xnd_vm_region *region)
 
   /* VM region was allocated by the checkpoint thread as a buffer
      for checkpoint file contents; Should be skipped. */
-  if (region->user_tag == XND_CKPT_BUF_USER_TAG)
+  if (xnd_vm_region_is_ckpt_buf (region))
     return false;
 
   if (DYLD_SHARED_CACHE_REGION (region->addr, region->size))
@@ -139,11 +171,11 @@ ckpt_buf_alloc (struct xnd_vm_range *range)
 {
   kern_return_t kr;
 
-  /* Allocations are tagged with XND_CKPT_BUF_USER_TAG so they
-     are correctly skipped during checkpoint. */
+  /* Allocations are tagged with XND_VM_USER_TAG so they will be
+     skipped during checkpoint. */
   kr = mach_vm_allocate (mach_task_self (), &range->addr, range->size,
                          VM_FLAGS_ANYWHERE
-                         | VM_MAKE_TAG (XND_CKPT_BUF_USER_TAG));
+                         | VM_MAKE_TAG (XND_VM_USER_TAG));
   if (kr != KERN_SUCCESS)
     {
       xnd_error ("mach_vm_allocate: %s\n", mach_error_string (kr));
@@ -162,7 +194,7 @@ ckpt_buf_realloc (struct xnd_vm_range *dst, struct xnd_vm_range *src)
                            &dst->addr, dst->size, 0,
                            VM_REALLOCATE_DEALLOCATE_SOURCE,
                            VM_FLAGS_ANYWHERE
-                           | VM_MAKE_TAG (XND_CKPT_BUF_USER_TAG));
+                           | VM_MAKE_TAG (XND_VM_USER_TAG));
   if (kr != KERN_SUCCESS)
     {
       xnd_error ("mach_vm_reallocate: %s\n", mach_error_string (kr));

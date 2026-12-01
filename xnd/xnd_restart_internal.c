@@ -99,7 +99,7 @@ jump (int fd)
 
   kr = mach_vm_map (mach_task_self (), &addr, rst_stacksize, 0,
                     VM_FLAGS_FIXED | VM_FLAGS_PURGABLE
-                    | VM_MAKE_TAG (XND_RESTART_VM_USER_TAG),
+                    | VM_MAKE_TAG (XND_VM_USER_TAG),
                     MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_DEFAULT,
                     VM_PROT_ALL, VM_INHERIT_NONE);
 

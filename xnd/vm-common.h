@@ -64,20 +64,16 @@ struct xnd_vm_page
    && (addr) + (size) <= DYLD_SHARED_CACHE_END)
 
 /* xnd_restart_internal VM definitions
-   XND_RESTART_VM_USER_TAG
-    user_tag specified when mapping xnd_restart_internal's stack
    XND_RESTART_BEHAVIOR_FLAG
     sentinel VM behavior flag used to mark xnd_restart_internal regions
    XND_RESTART_INHERIT_FLAG
     sentinel VM inherit flag used to mark xnd_restart_internal regions */
-#define XND_RESTART_VM_USER_TAG   240
 #define XND_RESTART_BEHAVIOR_FLAG VM_BEHAVIOR_RSEQNTL
 #define XND_RESTART_INHERIT_FLAG  VM_INHERIT_NONE
 
-/* xnd_checkpoint buffer region user tag; Used to identify regions
-   allocated by xnd_checkpoint as buffers for xnd_ckpt_entry's or
-   xnd_vm_region's before writing the checkpoint file. */
-#define XND_CKPT_BUF_USER_TAG 241
+/* xnd-specific user tag for tagging memory regions that should
+   be skipped during checkpoint. */
+#define XND_VM_USER_TAG 240
 
 /* Evaluates to true if a memory address is located between the
    start and end of a VM range */
@@ -85,8 +81,6 @@ struct xnd_vm_page
   ((uintptr_t) (ptr) >= (uintptr_t) (start) \
    && (uintptr_t) (ptr) < (uintptr_t) (end))
 
-/* TODO: change users of ONLY_{SAVE,RESTORE}_DIRTY_PAGES to use
-   DIRTY_PAGE_ONLY_P */
 /* Evalutes to true if saving/restoring only dirty pages for the
    given VM region should be considered. This includes regions in
    the dyld shared cache and libmalloc arena regions. */
@@ -101,8 +95,6 @@ struct xnd_vm_page
        || __region->user_tag == VM_MEMORY_MALLOC_MEDIUM         \
        || __region->user_tag == VM_MEMORY_MALLOC_LARGE;         \
    }))
-#define ONLY_SAVE_DIRTY_PAGES    DIRTY_PAGE_ONLY_P
-#define ONLY_RESTORE_DIRTY_PAGES DIRTY_PAGE_ONLY_P
 
 /* Exported symbol specifying the architecture-specific page size
    for the current process. */
@@ -145,10 +137,12 @@ extern vm_size_t vm_page_size;
 #define VM_PROT_STRING    vm_prot_string
 #define VM_INHERIT_STRING vm_inherit_string
 
-#define __XND_VM_ERROR(s)                                     \
-  _Generic ((s),                                              \
-            struct xnd_vm_region *: xnd_vm_region_error,      \
-            struct xnd_vm_page *: xnd_vm_page_error)
+#define __XND_VM_ERROR(s)                                       \
+  _Generic ((s),                                                \
+            struct xnd_vm_region *: xnd_vm_region_error,        \
+            const struct xnd_vm_region *: xnd_vm_region_error,  \
+            struct xnd_vm_page *: xnd_vm_page_error,            \
+            const struct xnd_vm_page *: xnd_vm_page_error)
 
 #define MACH_VM_ERROR(msg, kr, s) \
   __XND_VM_ERROR (s) ((msg), mach_error_string (kr), (s))
