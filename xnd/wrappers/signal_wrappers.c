@@ -306,7 +306,7 @@ static int
 sigsuspend_hook (const sigset_t *umask)
 {
   uint32_t sigcnt;
-  sigset_t mask, omask;
+  sigset_t mask;
   struct thread_info *self = thread_self ();
 
   xnd_assert (self != NULL);
