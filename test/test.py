@@ -225,19 +225,24 @@ if __name__ == "__main__":
         else:
             print(f"Unrecognized argument: {arg}")
             print(USAGE)
-            sys.exit(-1)
+            sys.exit(1)
 
     unknown = [t for t in test_ids if t not in config.CONFIG]
     if unknown:
         print(f"Unknown test id(s): {', '.join(unknown)}")
-        sys.exit(-1)
+        sys.exit(1)
 
     xnd = {}
     for x in config.XND_EXECUTABLES:
-      xnd[x] = "../" + x
+      path = str (config.CWD.parent / x)
+      if os.path.exists (path):
+        xnd[x] = path
+      else:
+        print (f"Unable to find: {x}")
+        sys.exit (1)
 
-    print (f"Running {len (test_ids)} regression tests")
-    print (f"Checkpoint/restart cycles: {iterations}\n")
+    print (f"Running {len (test_ids)} regression test(s)")
+    print (f"C/R cycles per test: {iterations}\n")
 
     results = {}
     for test_id in test_ids:

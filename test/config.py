@@ -21,6 +21,12 @@ TESTS = (
     "nas_bt_c",
     "nas_cg_c",
     "openssl_enc",
+    "swift-await",
+    "swift-task-sleep",
+    "dispatch-apply",
+    "workq-kevent-qos",
+    "workq-kevent64",
+    "sigsuspend",
 )
 
 XND_EXECUTABLES = ("xnd_launch", "xnd_restart", "xnd_command")
@@ -89,6 +95,12 @@ CONFIG = {
         "input": None,
         "args": [],
     },
+    "swift-task-sleep" : {
+      "name" : "Swift Task.sleep",
+      "path" : str (BIN / "07-swift-task-sleep"),
+      "input" : None,
+      "args" : [],
+    },
     "dispatch-apply" : {
       "name" : "dispatch-apply",
       "path" : str (BIN / "08-dispatch-apply"),
@@ -122,16 +134,17 @@ CONFIG = {
 }
 
 def display():
-    for test_id in TESTS:
-        cfg = CONFIG[test_id]
-        input = "None" if cfg["input"] is None else cfg["input"]
-        print(
-            f"{test_id}:\n"
-            f"   name: {cfg['name']}\n"
-            f"   path: {cfg['path']}\n"
-            f"   args: {cfg['args']}\n"
-            f"  input: {input}\n"
-        )
+  for test_id in TESTS:
+    cfg = CONFIG[test_id]
+    if True:
+      print (f"[{test_id}]")
+      print (f"  name: {cfg['name']}")
+      print (f"  path: {cfg['path']}")
+    if len (cfg['args']) != 0:
+      print (f"  args: {' '.join(cfg['args'])}")
+    if cfg['input'] is not None:
+      print (f" input: {cfg['input']}")
+    print ("\n", end='')
 
 def prepare_test(test_id: str):
     if not os.path.exists(CONFIG[test_id]["path"]):
