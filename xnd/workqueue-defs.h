@@ -50,9 +50,28 @@
 #define WQOPS_SHOULD_NARROW              0x200
 #define WQOPS_SETUP_DISPATCH             0x400
 
-/* __bsdthread_ctl commands */
-#define BSDTHREAD_CTL_WORKQ_ALLOW_KILL    0x1000
-#define BSDTHREAD_CTL_WORKQ_ALLOW_SIGMASK 0x4000
+/* __bsdthread_ctl commands (bsdthread_private.h) */
+#define BSDTHREAD_CTL_SET_QOS                                  0x10
+#define BSDTHREAD_CTL_GET_QOS                                  0x20
+#define BSDTHREAD_CTL_QOS_OVERRIDE_START                       0x40
+#define BSDTHREAD_CTL_QOS_OVERRIDE_END                         0x80
+#define BSDTHREAD_CTL_SET_SELF                                 0x100
+#define BSDTHREAD_CTL_QOS_OVERRIDE_RESET                       0x200
+#define BSDTHREAD_CTL_QOS_OVERRIDE_DISPATCH                    0x400
+#define BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_ADD   0x401
+#define BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_RESET 0x402
+#define BSDTHREAD_CTL_QOS_MAX_PARALLELISM                      0x800
+#define BSDTHREAD_CTL_WORKQ_ALLOW_KILL                         0x1000
+#define BSDTHREAD_CTL_DISPATCH_APPLY_ATTR                      0x2000
+#define BSDTHREAD_CTL_WORKQ_ALLOW_SIGMASK                      0x4000
+
+/* BSDTHREAD_CTL_QOS_MAX_PARALLELISM flags */
+#define _PTHREAD_QOS_PARALLELISM_COUNT_LOGICAL       0x1
+#define _PTHREAD_QOS_PARALLELISM_REALTIME            0x2
+#define _PTHREAD_QOS_PARALLELISM_CLUSTER_SHARED_RSRC 0x4
+
+/* BSDTHREAD_CTL_SET_SELF flags (qos_private.h) */
+#define _PTHREAD_SET_SELF_WQ_KEVENT_UNBIND 0x10
 
 /* workqueue config for pthread_workqueue_setup () */
 #define PTHREAD_WORKQUEUE_CONFIG_VERSION               2
@@ -110,6 +129,7 @@ struct kqueue_workloop_params
 extern int __workq_open (void);
 extern int __workq_kernreturn (int, void *, int, int);
 extern int __kqueue_workloop_ctl (uintptr_t, uint64_t, void *, size_t);
+extern int __bsdthread_ctl (uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 extern int pthread_workqueue_setup (struct pthread_workqueue_config *, size_t);
 
 #endif /* XND_WORKQUEUE_DEFS_H */

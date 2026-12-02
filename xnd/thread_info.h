@@ -22,20 +22,20 @@ extern int _pthread_workqueue_allow_send_signals (int);
 
 enum thread_state
 {
-  TS_EMBRYO, /* uninitialized thread */
-  TS_RUNNABLE, /* mostly initialized, but synchronizing with
-			   creator/parent thread */
-  TS_RUNNING, /* initialized and running */
-  TS_ZOMBIE, /* was exiting, possibly a zombie now */
-  TS_RECLAIMED, /* joined or cancelled, all resources for
-			   this thread can be freed */
-  TS_ATFORK, /* running atfork handlers */
-  TS_SIGNALED, /* signaled by checkpoint thread */
-  TS_SUSPENDING, /* saving state in signal handler
-			   before suspension */
-  TS_SUSPENDED, /* fully suspended in signal handler */
-  TS_UNSAFE, /* shouldn't be interrupted by a checkpoint
-			   until done with current critical section */
+  TS_EMBRYO,     /* uninitialized thread */
+  TS_RUNNABLE,   /* mostly initialized, but synchronizing with
+                    creator/parent thread */
+  TS_RUNNING,    /* initialized and running */
+  TS_ZOMBIE,     /* was exiting, possibly a zombie now */
+  TS_RECLAIMED,  /* joined or cancelled, all resources for
+                    this thread can be freed */
+  TS_ATFORK,     /* running atfork handlers */
+  TS_SIGNALED,   /* signaled by checkpoint thread */
+  TS_SUSPENDING, /* saving state in signal handler before suspension */
+  TS_SUSPENDED,  /* fully suspended in signal handler */
+  TS_UNSAFE,     /* shouldn't be interrupted by a checkpoint
+                    until done with current critical section */
+  TS_WQIDLE,     /* workqueue thread parked in the kernel */
 };
 
 struct thread_info
@@ -52,10 +52,33 @@ struct thread_info
   enum thread_state ti_state;
   uint16_t ti_depth;
   uint16_t ti_refcnt;
+
+  /* ti_wq_thread:
+      Set to non-zero for all workqueue threads
+     ti_wq_free:
+      Indicates an unclaimed thread struct for a restored workqueue
+      thread after restart
+     ti_wq_type:
+      One of (WQ_THREAD_WORKER, WQ_THREAD_KEVENT, WQ_THREAD_WORKLOOP)
+      (defined in workq.h); set when the workqueue thread enters its
+      callback function and changed from WQ_THREAD_KEVENT to
+      WQ_THREAD_WORKER if the kevent thread unbinds; this value is only
+      valid for the duration of the callback function and can change
+      between schedules
+     ti_wq_bucket:
+      The kevent QoS bucket (thread QoS or WQ_BUCKET_MANAGER, defined in
+      workq.h) from the priority passed to the callback function; it is
+      not changed by pthread_set_qos_class_self_np
+     ti_ckpt_thread:
+      Set to non-zero for the checkpoint thread only
+
+      ti_wq_free is protected by the thread list lock during restart. All
+      other fields are only written by the owner thread. */
   uint8_t ti_wq_thread : 1,
     ti_wq_free : 1,
-    ti_ckpt_thread : 1,
-    __unused_padding : 5;
+    ti_wq_type : 2,
+    ti_wq_bucket : 3,
+    ti_ckpt_thread : 1;
 
   /*
    * pthread_join context, ti_joinable is accessed atomically,
@@ -93,6 +116,13 @@ void thread_list_destroy (void);
 void thread_list_acquire (void);
 void thread_list_release (void);
 void thread_list_add_self (struct thread_info *);
+struct thread_info *thread_list_first (void);
+
+/* Iterate over the thread list; the caller must hold the thread list
+   lock (thread_list_acquire) */
+#define THREAD_LIST_FOREACH(t)                                          \
+  for ((t) = thread_list_first (); (t) != NULL;                         \
+       (t) = TAILQ_NEXT ((t), ti_entry))
 
 void thread_list_atfork_prepare (void);
 void thread_list_atfork_child (void);
@@ -152,7 +182,7 @@ unsafe_exit_internal (struct thread_info *t)
     }
 }
 
-#define __unsafe_enter(t)                        \
+#define thread_unsafe_enter(t)                   \
   ({                                             \
     bool __r = true;                             \
     struct thread_info *__t = (t);               \
@@ -163,7 +193,7 @@ unsafe_exit_internal (struct thread_info *t)
     __r;                                         \
   })
 
-#define __unsafe_exit(t)                           \
+#define thread_unsafe_exit(t)                      \
   do                                               \
     {                                              \
       struct thread_info *__t = (t);               \
@@ -174,7 +204,7 @@ unsafe_exit_internal (struct thread_info *t)
     }                                              \
   while (0)
 
-#define unsafe_enter() __unsafe_enter (thread_self ())
-#define unsafe_exit()  __unsafe_exit (thread_self ())
+#define unsafe_enter() thread_unsafe_enter (thread_self ())
+#define unsafe_exit()  thread_unsafe_exit (thread_self ())
 
 #endif /* XND_THREAD_INFO_H  */

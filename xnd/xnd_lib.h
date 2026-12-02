@@ -1,4 +1,4 @@
-/* ckpt.h */
+/* xnd_lib.h */
 #ifndef XND_LIB_H
 #define XND_LIB_H
 

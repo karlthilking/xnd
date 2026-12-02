@@ -65,7 +65,7 @@ static void prewake_joiner_threads (void);
 
 static _Thread_local struct thread_info *myself = NULL;
 static struct thread_info *_main_thread = NULL;
-static struct thread_info ckpt_thread = { 0 };
+static struct thread_info ckpt_thread = {0};
 
 /*
  * _xnd_is_threaded serves the same purpose as pthread_is_threaded_np(),
@@ -73,7 +73,7 @@ static struct thread_info ckpt_thread = { 0 };
  */
 __private_extern bool _xnd_is_threaded = false;
 
-__private_extern struct thread_list thread_list;
+static struct thread_list thread_list;
 static pthread_mutex_t thread_list_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static struct thread_list zombie_list;
@@ -144,6 +144,10 @@ thread_list_destroy (void)
     thread_reap (t);
 
   zombie_list_destroy ();
+
+  /* This thread's thread_info was just freed; unsafe_enter and
+     unsafe_exit are no-ops for a NULL thread_self () */
+  myself = NULL;
   xnd_tlv_fini ();
 }
 
@@ -182,14 +186,15 @@ thread_list_add_self (struct thread_info *t)
   thread_list_add ();
 }
 
-/*
- * thread_list_remove:
- *  Remove a thread from the thread list. thread_list_remove should
- *  only ever be called by the checkpoint thread, and should be
- *  called while thread_list_lock is already acquired. Joined threads
- *  are freed, while other exited threads are inserted into a zombie
- *  list until they are joined.
- */
+struct thread_info *
+thread_list_first (void)
+{
+  return TAILQ_FIRST (&thread_list);
+}
+
+/* Remove a thread from the thread list. Reapable threads are discarded,
+   while others are moved to the zombie list. Only the checkpoint thread
+   should call thread_list_remove and thread_list_lock should be held. */
 static void
 thread_list_remove (struct thread_info *t)
 {
@@ -451,7 +456,7 @@ thread_init (void *(*start_routine) (void *), void *arg)
 static bool
 thread_reapable (struct thread_info *t)
 {
-  u16 ref;
+  uint16_t ref;
   bool reapable, joinable, has_joiner;
   enum thread_state state;
 
@@ -464,8 +469,8 @@ thread_reapable (struct thread_info *t)
       joinable = xnd_atomic_load_acquire (&t->ti_joinable);
       if (!joinable)
         {
-          /* If we can't grab t->ti_lock, assume that
-	     the joiner is holding the lock. */
+          /* If we can't acquire t->ti_lock, assume that the joiner is
+             holding the lock. */
           if (pthread_mutex_trylock (&t->ti_lock) != 0)
             has_joiner = true;
           else
@@ -513,7 +518,18 @@ thread_fini (void *arg)
 {
   struct thread_info *self = (struct thread_info *) arg;
 
-  xnd_atomic_cmpxchg_spin_acquire (&self->ti_state, TS_RUNNING, TS_ZOMBIE);
+  /* An idle workqueue thread can be told to exit by the kernel while
+     its state is still TS_WQIDLE */
+  if (self->ti_wq_thread)
+    workq_thread_exit_hook (self);
+
+  /* This may overwrite TS_SIGNALED if the checkpoint thread attempted
+     to send the checkpoint signal to this thread, but this thread can
+     not be checkpointed after __disable_threadsignal has already ran.
+
+     The checkpoint thread will eventually observe __pthread_kill set
+     errno to ESRCH and leave this thread out of the checkpoint. */
+  xnd_atomic_store_release (&self->ti_state, TS_ZOMBIE);
 
   xpthread_mutex_lock (&self->ti_lock);
   if (self->ti_joiner != NULL)
@@ -541,10 +557,8 @@ thread_list_find_pthread (struct thread_list *list, pthread_t p)
   struct thread_info *t;
 
   TAILQ_FOREACH (t, list, ti_entry)
-    {
-      if (t->ti_self == p)
-        return t;
-    }
+    if (t->ti_self == p)
+      return t;
 
   return NULL;
 }
@@ -731,7 +745,8 @@ ckpt_thread_work (void *arg)
       prewake_joiner_threads ();
 
       set_xnd_state (XND_RUNNING);
-      workq_resume ();
+      workq_resume_after_restore ();
+      workq_replay ();
       barrier_release ();
     }
 
@@ -753,22 +768,17 @@ ckpt_thread_work (void *arg)
       thread_save_tls ();
       thread_save_sig_state (NULL);
 
-      /*
-     * Suspend user threads and transition from XND_CKPTPENDING
-     * to XND_SUSPENDING.
-     */
+      /* Suspend user threads and transition from XND_CKPT_PENDING
+         to XND_SUSPENDING. */
       set_xnd_state (XND_SUSPINPROG);
       workq_suspend ();
       suspend_threads ();
       wait_for_exiting_threads ();
       zombie_list_filter ();
 
-      /*
-     * Wait for all threads to arrive at the barrier and
-     * transition from XND_SUSPENDING -> XND_CKPTINPROG.
-     */
+      /* Wait for all threads to arrive at the barrier and transition
+         from XND_SUSPENDING -> XND_CKPTINPROG. */
       barrier_arrival_wait ();
-
       set_xnd_state (XND_CKPTINPROG);
       xnd_precheckpoint ();
 
@@ -789,7 +799,7 @@ ckpt_thread_work (void *arg)
      *  XND_CKPTINPROG -> XND_RUNNING
      */
       set_xnd_state (XND_RUNNING);
-      workq_resume ();
+      workq_resume_after_suspend ();
       barrier_release ();
     }
 
@@ -873,8 +883,8 @@ static inline bool
 try_suspend_threads (int ckptsig, int *count)
 {
   struct thread_info *t, *next;
-  int err, sig, nsuspended = 0;
-  bool hit, retry = false;
+  int ret, nsuspended = 0;
+  bool retry = false;
   enum thread_state state;
 
   thread_list_acquire ();
@@ -887,36 +897,42 @@ try_suspend_threads (int ckptsig, int *count)
           continue;
         }
 
-      sig = 0;
       state = xnd_atomic_load_acquire (&t->ti_state);
       switch (state)
         {
         case TS_RUNNING:
-          sig = ckptsig;
-          hit = xnd_atomic_cmpxchg_weak_acq_rel (&t->ti_state, state,
-                                                 TS_SIGNALED);
-          if (!hit)
+          if (!xnd_atomic_cmpxchg_weak_acq_rel (&t->ti_state, TS_RUNNING,
+                                                TS_SIGNALED))
             {
               retry = true;
               break;
             }
-          fallthrough;
-        case TS_SIGNALED:
-          /*
-			 * state = TS_RUNNING -> sig = ckptsig
-			 * state = TS_SIGNALED -> sig = 0
-			 */
-          err = pthread_kill (t->ti_self, sig);
-          if (err == ESRCH)
+
+          ret = __pthread_kill (t->ti_kport, ckptsig);
+          if (ret == 0)
+            retry = true;
+          else if (errno == ESRCH)
             {
+              /* Undo TS_SIGNALED from cmpxchg and remove from the
+                 thread list. */
+              xnd_atomic_cmpxchg_relaxed (&t->ti_state, TS_SIGNALED,
+                                          TS_RUNNING);
               thread_list_remove (t);
-              continue;
             }
-          else if (err != 0)
+          break;
+        case TS_SIGNALED:
+          /* Liveness check */
+          ret = __pthread_kill (t->ti_kport, 0);
+          if (ret == 0)
+            retry = true;
+          else if (errno == ESRCH)
             {
-              xnd_strerror ("pthread_kill", err);
+              /* Undo TS_SIGNALED and remove from the thread list. */
+              xnd_atomic_cmpxchg_relaxed (&t->ti_state, TS_SIGNALED,
+                                          TS_RUNNING);
+              thread_list_remove (t);
             }
-          fallthrough;
+          break;
         case TS_UNSAFE:
         case TS_EMBRYO:
         case TS_RUNNABLE:
@@ -926,10 +942,16 @@ try_suspend_threads (int ckptsig, int *count)
         case TS_SUSPENDING:
           nsuspended++;
           break;
+        case TS_ZOMBIE:
         case TS_RECLAIMED:
+          /* Exiting or already exited thread (and possibly joined too);
+             Remove this thread from the thread list. It will either be
+             freed or moved to the zombie list. */
           thread_list_remove (t);
           break;
-        case TS_ZOMBIE:
+        case TS_WQIDLE:
+          /* Idle workqueue threads are parked in the kernel and can't
+             leave without passing the workqueue gate */
           break;
         default:
           unreachable ();
@@ -968,7 +990,7 @@ restore_threads (void)
   pthread_t p;
   pthread_attr_t attr, *attrp;
   sigset_t list, mask;
-  struct thread_info *t;
+  struct thread_info *t, *next;
 
   barrier_arrived = 0;
   barrier_expected = 0;
@@ -982,65 +1004,148 @@ restore_threads (void)
   sigemptyset (&list);
   mask = ckpt_thread.ti_siglist;
 
-  TAILQ_FOREACH (t, &thread_list, ti_entry)
+  TAILQ_FOREACH_SAFE (t, &thread_list, ti_entry, next)
     {
+      /* Discard workqueue threads that were idle at checkpoint time
+         from the thread list. */
+      if (t->ti_wq_thread && t->ti_state == TS_WQIDLE)
+        {
+          /* Not thread_list_remove, which would move the thread to
+             the zombie list since it was never joined */
+          TAILQ_REMOVE (&thread_list, t, ti_entry);
+          thread_reap (t);
+          continue;
+        }
+
+      /* Threads created by pthread_create and active workqueue threads
+         are accounted for by barrier_expected and included in the
+         process-wide pending signal set. */
       barrier_expected++;
-      sigandset (&list, &mask, &t->ti_siglist), mask = list;
-      /* workqueue threads are restored independently of normal user
-	 threads via workq_restore () called in ckpt_thread_work () */
-      if (t->ti_wq_thread)
-        continue;
-      attrp = (t->ti_joinable ? NULL : &attr);
-      xpthread_create (&p, attrp, thread_restart, t);
+      sigandset (&list, &mask, &t->ti_siglist);
+      mask = list;
+
+      /* Only restore non-workqueue threads, active workqueue threads
+         are restored separately in workq_restore. */
+      if (!t->ti_wq_thread)
+        {
+          attrp = (t->ti_joinable ? NULL : &attr);
+          xpthread_create (&p, attrp, thread_restart, t);
+        }
     }
 
-  /* p_siglist is the intersection of every thread's set of
-     pending signals, informing us of which pending signals
-     were process-directed rather than thread-directed */
+  /* p_siglist is the intersection of every thread's pending signal set,
+     i.e. the set of pending signals that were process-directed rather
+     than thread-directed */
   p_siglist = list;
+  
   thread_list_release ();
   xpthread_mutex_unlock (&ckpt_mtx);
   xpthread_attr_destroy (&attr);
 }
 
+/* Set up thread port virtualization after restart before restoring
+   user threads. The user/virtual port name (ti_uport) is kept in
+   __TSD_MACH_THREAD_SELF, and the kernel port in inserted into the
+   thread port translation table in thread_restart. */
+static void
+thread_ports_restore (void)
+{
+  size_t n = 1;
+  struct thread_info *t;
+
+  thread_list_acquire ();
+  zombie_list_acquire ();
+
+  TAILQ_FOREACH (t, &thread_list, ti_entry)
+    n++;
+  tport_tbl_init (n);
+
+  /* ti_kport of every other thread is a name from the checkpointed
+     process; clear it until the thread is restored so it is never
+     passed to the kernel or deallocated by thread_reap. */
+  thread_port_reserve (&ckpt_thread);
+  TAILQ_FOREACH (t, &thread_list, ti_entry)
+    {
+      t->ti_kport = MACH_PORT_NULL;
+      thread_port_reserve (t);
+    }
+  TAILQ_FOREACH (t, &zombie_list, ti_entry)
+    {
+      t->ti_kport = MACH_PORT_NULL;
+      thread_port_reserve (t);
+    }
+
+  zombie_list_release ();
+  thread_list_release ();
+
+  thread_port_insert (&ckpt_thread);
+}
+
+static void
+thread_port_reserve (struct thread_info *t)
+{
+  kern_return_t kr;
+  mach_port_t task = mach_task_self ();
+
+  /* The checkpoint thread can be running on a thread whose port has
+     another thread's old name (the main thread's in particular). That
+     thread's translation makes the reservation unnecessary. */
+  if (!MACH_PORT_VALID (t->ti_uport) || t->ti_uport == ckpt_thread.ti_kport)
+    return;
+
+  kr = mach_port_allocate_name (task, MACH_PORT_RIGHT_RECEIVE, t->ti_uport);
+  if (kr != KERN_SUCCESS)
+    xnd_warn ("Failed to reserve thread port 0x%x: %s\n",
+              t->ti_uport, mach_error_string (kr));
+}
+
+/* Called by each restored thread, after it sets ti_kport and before
+   the restart barrier is released (see thread-port.h) */
+static void
+thread_port_insert (struct thread_info *t)
+{
+  int ret;
+  
+  if (t->ti_uport != t->ti_kport)
+    {
+      ret = tport_tbl_insert (t->ti_uport, t->ti_kport);
+      if (ret != 0)
+        xnd_panic ("tport_tbl_insert (0x%x -> 0x%x) failed\n",
+                   t->ti_uport, t->ti_kport);
+    }
+}
+
+/* Translate userspace thread port to kernel thread port. MACH_PORT_NULL
+   returned by tport_tbl_user_to_kern means to thread port is not
+   virtualized, so uport is a valid thread port.*/
+mach_port_t
+thread_user_to_kern (mach_port_t uport)
+{
+  mach_port_t kport = tport_tbl_user_to_kern (uport);
+  return kport == MACH_PORT_NULL ? uport : kport;
+}
+
 static void
 wait_for_exiting_threads (void)
 {
-  int err, exiting, exited;
-  struct thread_info *t, *next;
-  enum thread_state state;
+  uint16_t exiting;
+  struct thread_info *t;
 
-  thread_list_acquire ();
+  /* Poll the zombie list until all zombie threads have exited. */
   do
     {
       exiting = 0;
-      exited = 0;
-      TAILQ_FOREACH_SAFE (t, &thread_list, ti_entry, next)
-        {
-          state = xnd_atomic_load_relaxed (&t->ti_state);
-          switch (state)
-            {
-            case TS_RECLAIMED:
-              thread_list_remove (t);
-              break;
-            case TS_ZOMBIE:
-              exiting++;
-              err = pthread_kill (t->ti_self, 0);
-              if (err == ESRCH)
-                {
-                  exited++;
-                  thread_list_remove (t);
-                }
-              break;
-            default:
-              break;
-            }
-        }
+      zombie_list_acquire ();
 
-      usleep (50);
+      TAILQ_FOREACH (t, &zombie_list, ti_entry)
+        if (!thread_exited (t))
+          exiting++;
+
+      zombie_list_release ();
+      if (exiting != 0)
+        usleep (50);
     }
-  while (exiting != exited);
-  thread_list_release ();
+  while (exiting != 0);
 }
 
 static void
@@ -1125,48 +1230,6 @@ out:
     pthread_setcancelstate (cancelstate, NULL);
 
   xnd_atomic_store_release (&myself->ti_state, TS_RUNNING);
-}
-
-/*
- * thread_suspend_safe
- *  Safely suspend for a checkpoint voluntarily.
- *
- *  If unsafe_enter () succeeds before a checkpoint occurs, the
- *  calling thread can safely manipulate its signal mask atomically
- *  and suspend for a checkpoint using sigwait ().
- *
- *  If unsafe_enter () did not succeed until after a checkpoint
- *  occurred, the calling thread still achieved the effect of pausing
- *  its execution until a checkpoint. The thread can simply call
- *  unsafe_exit () before returning.
- */
-void
-thread_suspend_safe (void)
-{
-  sigset_t mask, omask;
-  int ret, sig, ckptsig = env_get_ckpt_signal ();
-
-  sigemptyset (&mask);
-  sigaddset (&mask, ckptsig);
-
-  if (unsafe_enter ())
-    {
-      xpthread_sigmask (SIG_BLOCK, &mask, &omask);
-      unsafe_exit ();
-    }
-  else
-    {
-      unsafe_exit ();
-      return;
-    }
-
-  ret = sigwait (&mask, &sig);
-  if (ret != 0)
-    xnd_panic ("sigwait: %s\n", strerror (errno));
-  if (sig != ckptsig)
-    xnd_panic ("(sig = %s) != ckptsig\n", strsignal (sig));
-
-  xpthread_sigmask (SIG_SETMASK, &omask, NULL);
 }
 
 void *
@@ -1378,7 +1441,7 @@ thread_save_sig_state (ucontext_t *ucp)
 static void
 thread_restore_sig_state (void)
 {
-  int err, ret, ckptsig = env_get_ckpt_signal ();
+  int ret, ckptsig = env_get_ckpt_signal ();
 
   /*
 	 * sigreturn will already restore this signal mask once
@@ -1386,10 +1449,10 @@ thread_restore_sig_state (void)
 	 * restoring the signal mask early will allow us to re-raise
 	 * pending signals.
 	 */
-  err = pthread_sigmask (SIG_SETMASK, &myself->ti_sigmask, NULL);
-  if (err != 0)
+  ret = pthread_sigmask (SIG_SETMASK, &myself->ti_sigmask, NULL);
+  if (ret != 0)
     {
-      xnd_strerror ("pthread_sigmask", err);
+      xnd_strerror ("pthread_sigmask", ret);
       sigemptyset (&myself->ti_sigmask);
     }
 
@@ -1417,9 +1480,9 @@ thread_restore_sig_state (void)
       if (sigismember (&myself->ti_siglist, sig)
           && sigismember (&myself->ti_sigmask, sig))
         {
-          err = pthread_kill (myself->ti_self, sig);
-          if (err != 0)
-            xnd_strerror ("pthread_kill", err);
+          ret = __pthread_kill (myself->ti_kport, sig);
+          if (ret != 0)
+            xnd_strerror ("__pthread_kill", errno);
         }
     }
 }
@@ -1449,6 +1512,8 @@ thread_state_string (enum thread_state state)
       return "TS_SUSPENDED";
     case TS_UNSAFE:
       return "TS_UNSAFE";
+    case TS_WQIDLE:
+      return "TS_WQIDLE";
     default:
       break;
     }

@@ -146,9 +146,14 @@ pthread_join_hook (pthread_t p, void **value_ptr)
   xnd_assert (self != NULL);
 
   t = thread_from_pthread_acquire_ref (p);
-  state = xnd_atomic_load_relaxed (&t->ti_state);
+  if (t == NULL)
+    {
+      err = ESRCH;
+      goto out;
+    }
 
-  if (t == NULL || state == TS_RECLAIMED)
+  state = xnd_atomic_load_relaxed (&t->ti_state);
+  if (state == TS_RECLAIMED)
     {
       err = ESRCH;
       goto out;
@@ -180,20 +185,15 @@ pthread_join_hook (pthread_t p, void **value_ptr)
   t->ti_joiner = self;
   while (t->ti_state != TS_ZOMBIE)
     {
-      /*
-		 * pthread_joiner_cond_cleanup will clear t->ti_joiner,
-		 * release t->ti_lock, and drop our reference to the
-		 * thread if we are cancelled in pthread_cond_wait.
-		 */
+      /* pthread_joiner_cond_cleanup will clear t->ti_joiner, release
+         t->ti_lock, and drop our reference to the thread if we are
+         cancelled in pthread_cond_wait. */
       pthread_cleanup_push (pthread_joiner_cond_cleanup, t);
       xpthread_cond_wait (&t->ti_cond, &t->ti_lock);
       pthread_cleanup_pop (0);
 
-      /*
-		 * If t->ti_joinable changes from true to false while
-		 * we were waiting, the thread was detached via
-		 * pthread_detach().
-		 */
+      /* If t->ti_joinable changes from true to false while we were
+         waiting, the thread was detached via pthread_detach (). */
       if (!t->ti_joinable)
         {
           t->ti_joiner = NULL;
@@ -215,7 +215,9 @@ pthread_join_hook (pthread_t p, void **value_ptr)
     xnd_atomic_store_relaxed (&t->ti_state, TS_RECLAIMED);
 
 out:
-  xnd_atomic_dec_release (&t->ti_refcnt);
+  if (t != NULL)
+    xnd_atomic_dec_release (&t->ti_refcnt);
+
   return err;
 }
 
@@ -252,24 +254,23 @@ pthread_detach_hook (pthread_t p)
 }
 
 int
-pthread_kill_hook (pthread_t p, int sig)
+__pthread_kill_hook (mach_port_t uport, int sig)
 {
-  int err, ckptsig = env_get_ckpt_signal ();
+  int ret;
 
-  if (sig == ckptsig)
-    {
-      xnd_warn ("signal is reserved: %s\n", strsignal (ckptsig));
-      return EINVAL;
-    }
+  /* Block checkpoint signal from being sent by user thread. */
+  if (sig == env_get_ckpt_signal ())
+    return EINVAL;
 
+  /* Translate user thread port to kernel thread port. */
   unsafe_enter ();
-  err = pthread_kill (p, sig);
+  ret = __pthread_kill (thread_user_to_kern (uport), sig);
   unsafe_exit ();
 
-  return err;
+  return ret;
 }
+INTERPOSE (__pthread_kill_hook, __pthread_kill);
 
 INTERPOSE (pthread_create_hook, pthread_create);
 INTERPOSE (pthread_join_hook, pthread_join);
 INTERPOSE (pthread_detach_hook, pthread_detach);
-INTERPOSE (pthread_kill_hook, pthread_kill);

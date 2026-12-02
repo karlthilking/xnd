@@ -8,6 +8,7 @@
 #include "pac.h"
 #include "tls.h"
 #include "thread_info.h"
+#include "workq.h"
 #include "shared_cache.h"
 #include "pid/pid.h"
 #include "util/debug.h"
@@ -60,6 +61,9 @@ set_xnd_state (enum xnd_state state)
 void
 xnd_precheckpoint (void)
 {
+  /* Wait for the workqueue to reach a quiescent point. */
+  workq_preckpt ();
+
   sig_state_save ();
   fd_table_save ();
   pthread_ptr_munge_save ();
@@ -68,7 +72,7 @@ xnd_precheckpoint (void)
 void
 xnd_postcheckpoint (void)
 {
-  xnd_epoch++;
+  xnd_atomic_inc_relaxed (&xnd_epoch);
 }
 
 /*
@@ -83,7 +87,7 @@ xnd_postrestart_early (void)
   uint64_t epoch;
 
   pthread_ptr_munge_restore ();
-  epoch = xnd_epoch++;
+  epoch = xnd_atomic_fetch_inc_relaxed (&xnd_epoch);
   connect_to_coord_on_restart ();
   enter_coord_barrier (COORD_BARRIER_POSTRESTART);
 
@@ -311,6 +315,7 @@ xnd_cleanup (void)
 
   xnd_log_cleanup ();
   fd_table_destroy ();
+  workq_free ();
   thread_list_destroy ();
 
   /* If libxnd was loaded into a temporary arm64 executable, unlink the 
