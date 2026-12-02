@@ -249,22 +249,29 @@ void xnd_restart_target::create_process(bool create_roots) const noexcept
         unreachable();
 }
 
-int main(int argc, char *argv[])
+int
+main(int argc, char *argv[])
 {
 	int stat, code;
 	pid_t ret, child;
-	const char *ckptdir = nullptr;
+	const char *arg, *ckptdir = nullptr;
 
-	for (char **p = argv + 1; *p != NULL; p++) {
-		if (strncmp(*p, "--pause", sizeof("--pause")) == 0) {
-			restart_pause = true;
-		} else if (access(*p, F_OK) == 0) {
-			ckptdir = *p;
-		} else {
-			xnd_error("Invalid argument: %s\n", *p);
-			exit(XND_EXIT_FAILURE);
-		}
-	}
+#define shift() *(argc--, argv++)
+  shift ();
+  while (argc > 0)
+    {
+      arg = shift ();
+      if (strcmp (arg, "--pause") == 0)
+        restart_pause = true;
+      else if (access (arg, F_OK) == 0)
+        ckptdir = arg;
+      else
+        {
+          xnd_error ("Unrecognized argument: %s\n", arg);
+          exit (XND_EXIT_FAILURE);
+        }
+    }
+#undef shift
 
 	restore_parent_setup();
 	info = new xnd_restart_info(ckptdir);
