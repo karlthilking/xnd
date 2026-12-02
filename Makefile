@@ -13,6 +13,10 @@ else
 OPTFLAGS := -O2
 endif
 
+VPATH := \
+	xnd xnd/util xnd/platform xnd/platform/ucontext \
+	xnd/coordinator xnd/pid xnd/wrappers xnd/synch
+
 CFLAGS := \
 	-std=c17 -Wall -Wno-deprecated-declarations \
 	-Wimplicit-fallthrough -D_XOPEN_SOURCE \
@@ -25,117 +29,125 @@ CXXFLAGS := \
 	-DDEVELOPMENT=$(DEVELOPMENT) -DTIMING=$(TIMING) -DDEBUG=$(DEBUG) \
 	-g $(OPTFLAGS) -arch $(ARCH) -iquote . -iquote ./include
 
-LIBXND_OBJS := \
-        $(BUILD)/xnd_lib.o \
-        $(BUILD)/pac.o \
-        $(BUILD)/vm_common.o \
-        $(BUILD)/vm_checkpoint.o \
-        $(BUILD)/writeckpt.o \
-        $(BUILD)/shared_cache.o \
-        $(BUILD)/thread_info.o \
-	$(BUILD)/tls.o \
-        $(BUILD)/ckptfile.o \
-        $(BUILD)/log.o \
-        $(BUILD)/error.o \
-        $(BUILD)/path.o \
-        $(BUILD)/debug.o \
-        $(BUILD)/signal.o \
-        $(BUILD)/_setcontext.o \
-        $(BUILD)/setcontext.o \
-        $(BUILD)/pid_table.o \
-        $(BUILD)/pid_table_common.o \
-        $(BUILD)/io.o \
-        $(BUILD)/exe.o \
-        $(BUILD)/xnd_coord_api.o \
-        $(BUILD)/xnd_coord_client.o \
-	$(BUILD)/xnd_coord_common.o \
-        $(BUILD)/time_wrappers.o \
-        $(BUILD)/stdlib_wrappers.o \
-        $(BUILD)/signal_wrappers.o \
-        $(BUILD)/pthread_wrappers.o \
-        $(BUILD)/file_wrappers.o \
-        $(BUILD)/fd_table.o \
-        $(BUILD)/pid_wrappers.o \
-        $(BUILD)/fd.o \
-        $(BUILD)/env.o \
-        $(BUILD)/compress.o \
-	$(BUILD)/wq_wrappers.o \
-	$(BUILD)/workq.o
+libxnd-SRCS := \
+        xnd_lib.c \
+        pac.c \
+        vm-common.c \
+        vm-checkpoint.c \
+        writeckpt.c \
+        shared_cache.c \
+        thread_info.c \
+	tls.c \
+        ckptfile.c \
+        log.c \
+        error.c \
+        path.c \
+        debug.c \
+        signal.c \
+        _setcontext.s \
+        setcontext.c \
+        pid_table.cpp \
+        pid_table_common.cpp \
+        io.c \
+        exe.c \
+        xnd_coord_api.c \
+        xnd_coord_client.c \
+	xnd_coord_common.c \
+        time_wrappers.c \
+        stdlib_wrappers.c \
+        signal_wrappers.c \
+        pthread_wrappers.c \
+        file_wrappers.c \
+        fd_table.c \
+        pid_wrappers.c \
+        fd.c \
+        env.c \
+        compress.c \
+	wq_wrappers.c \
+	workq.c \
+	kevent.c \
+	kevent-wrappers.c \
+	ulock-wrappers.c \
+	thread-port.c \
+	thread-port-wrappers.c \
+	xnd-ulock.c \
+	xnd-sem.c
 
-XND_RESTART_INTERNAL_SRCS := \
-        xnd/xnd_restart_internal.c \
-        xnd/pac.c \
-        xnd/vm_common.c \
-        xnd/vm_restore.c \
-        xnd/readckpt.c \
-        xnd/shared_cache.c \
-	xnd/util/io.c \
-        xnd/util/error.c \
-        xnd/util/path.c \
-        xnd/platform/ucontext/setcontext.c \
-        xnd/platform/ucontext/_setcontext.s
+xnd-restart-internal-SRCS := \
+        xnd_restart_internal.c \
+        pac.c \
+        vm-common.c \
+        vm-restore.c \
+        readckpt.c \
+        shared_cache.c \
+	io.c \
+        error.c \
+        path.c \
+        setcontext.c \
+        _setcontext.s
 
-XND_LAUNCH_OBJS := \
-        $(BUILD)/xnd_launch.o \
-        $(BUILD)/ckptfile.o \
-        $(BUILD)/exe.o \
-        $(BUILD)/macho.o \
-        $(BUILD)/path.o \
-        $(BUILD)/shared_cache.o \
-        $(BUILD)/io.o \
-        $(BUILD)/error.o \
-        $(BUILD)/env.o \
-        $(BUILD)/xnd_coord_api.o \
-	$(BUILD)/xnd_coord_common.o
+xnd-launch-SRCS := \
+        xnd_launch.c \
+        ckptfile.c \
+        exe.c \
+        macho.c \
+        path.c \
+        shared_cache.c \
+        io.c \
+        error.c \
+        env.c \
+        xnd_coord_api.c \
+	xnd_coord_common.c
 
-XND_COMMAND_OBJS := \
-	$(BUILD)/xnd_command.o \
-	$(BUILD)/error.o \
-	$(BUILD)/path.o \
-	$(BUILD)/io.o \
-	$(BUILD)/exe.o \
-	$(BUILD)/xnd_coord_api.o \
-	$(BUILD)/xnd_coord_common.o
+xnd-command-SRCS := \
+	xnd_command.c \
+	error.c \
+	path.c \
+	io.c \
+	exe.c \
+	xnd_coord_api.c \
+	xnd_coord_common.c
 
-XND_COORD_OBJS := \
-        $(BUILD)/shared_cache.o \
-        $(BUILD)/ckptfile.o \
-        $(BUILD)/io.o \
-        $(BUILD)/error.o \
-        $(BUILD)/fd.o \
-        $(BUILD)/env.o \
-        $(BUILD)/path.o \
-        $(BUILD)/pid_table_common.o \
-        $(BUILD)/proc_list.o \
-        $(BUILD)/xnd_coord.o \
-	$(BUILD)/xnd_coord_common.o
+xnd-coordinator-SRCS := \
+        shared_cache.c \
+        ckptfile.c \
+        io.c \
+        error.c \
+        fd.c \
+        env.c \
+        path.c \
+        pid_table_common.cpp \
+        proc_list.c \
+        xnd_coord.c \
+	xnd_coord_common.c
 
-XND_RESTART_OBJS := \
-        $(BUILD)/xnd_restart.o \
-        $(BUILD)/exe.o \
-        $(BUILD)/path.o \
-        $(BUILD)/io.o \
-        $(BUILD)/env.o \
-        $(BUILD)/xnd_coord_api.o \
-	$(BUILD)/xnd_coord_common.o \
-        $(BUILD)/shared_cache.o \
-        $(BUILD)/error.o \
-        $(BUILD)/ckptfile.o \
-        $(BUILD)/compress.o
+xnd-restart-SRCS := \
+        xnd_restart.cpp \
+        exe.c \
+        path.c \
+        io.c \
+        env.c \
+        xnd_coord_api.c \
+	xnd_coord_common.c \
+        shared_cache.c \
+        error.c \
+        ckptfile.c \
+        compress.c
 
-XND_PRINT_OBJS := \
-        $(BUILD)/xnd_print.o \
-        $(BUILD)/compress.o \
-        $(BUILD)/error.o \
-        $(BUILD)/path.o \
-        $(BUILD)/io.o
+xnd-print-SRCS := \
+        xnd_print.c \
+        compress.c \
+        error.c \
+        path.c \
+        io.c \
+	vm-common.c
 
-XND_MACHO_PARSE_OBJS := \
-	$(BUILD)/xnd_macho_parse.o \
-	$(BUILD)/io.o \
-	$(BUILD)/error.o \
-	$(BUILD)/path.o \
-	$(BUILD)/macho.o
+xnd-macho-parse-SRCS := \
+	xnd_macho_parse.c \
+	io.c \
+	error.c \
+	path.c \
+	macho.c
 
 ALL := \
         $(BUILD)/xnd_launch \
@@ -147,7 +159,17 @@ ALL := \
         $(BUILD)/libxnd.dylib \
 	$(BUILD)/xnd_macho_parse
 
+# Core xnd executables only, excludes xnd_print and mach-o parser
+CORE := \
+	$(BUILD)/xnd_launch \
+	$(BUILD)/xnd_restart \
+	$(BUILD)/xnd_restart_internal \
+	$(BUILD)/xnd_command \
+	$(BUILD)/xnd_coordinator \
+	$(BUILD)/libxnd.dylib
+
 all: $(ALL)
+core: $(CORE)
 
 debug:
 	$(MAKE) clean
@@ -160,60 +182,74 @@ release:
 $(BUILD):
 	mkdir -p $@
 
-vpath %.c xnd xnd/util xnd/platform xnd/platform/ucontext xnd/coordinator xnd/pid xnd/wrappers
-vpath %.cpp xnd xnd/pid
-vpath %.s xnd/platform/ucontext
+objs-add-prefix = $(addprefix $(BUILD)/,$(1))
+objs-add-suffix = $(addsuffix .$(1).o,$(basename $($(1)-SRCS)))
+srcs-to-objs = $(call objs-add-prefix,$(call objs-add-suffix,$(1)))
 
-$(BUILD)/%.o: %.c | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+# Pattern rules for the objects of program $(1) (named %.$(1).o),
+# compiled with the program's extra flags in $(1)-FLAGS
+define obj-rules
+$$(BUILD)/%.$(1).o: %.c | $$(BUILD)
+	$$(CC) $$(CFLAGS) $$($(1)-FLAGS) -c $$< -o $$@
+$$(BUILD)/%.$(1).o: %.cpp | $$(BUILD)
+	$$(CXX) $$(CXXFLAGS) $$($(1)-FLAGS) -c $$< -o $$@
+$$(BUILD)/%.$(1).o: %.s | $$(BUILD)
+	$$(CC) $$(CFLAGS) $$($(1)-FLAGS) -c $$< -o $$@
+endef
 
-$(BUILD)/%.o: %.cpp | $(BUILD)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+PROGS := \
+	libxnd xnd-restart xnd-launch xnd-print xnd-command \
+	xnd-coordinator xnd-macho-parse
+$(foreach p,$(PROGS),$(eval $(call obj-rules,$(p))))
 
-$(BUILD)/%.o: %.s | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
-
-XRCC_FLAGS := $(CFLAGS) -fsanitize=address,undefined
+xrcc-FLAGS := $(CFLAGS) -fsanitize=address,undefined
 $(BUILD)/xrcc: xrcc.c | $(BUILD)
-	$(CC) $(XRCC_FLAGS) -DCC='"$(CC)"' -o $@ $<
+	$(CC) $(xrcc-FLAGS) -DCC='"$(CC)"' -o $@ $<
 
 XRCC := $(BUILD)/xrcc
-$(BUILD)/xnd_restart_internal: $(XND_RESTART_INTERNAL_SRCS) | $(XRCC)
+$(BUILD)/xnd_restart_internal: $(xnd-restart-internal-SRCS) | $(XRCC)
 	$(XRCC) $(CFLAGS) -fno-stack-protector \
-	-MF $(BUILD)/xnd-restart.defs -o $@ $^
+	-MF $(BUILD)/xnd-restart.d -o $@ $^
 
-$(BUILD)/xnd-restart.defs: $(BUILD)/xnd_restart_internal
+$(BUILD)/xnd-restart.d: $(BUILD)/xnd_restart_internal
 
-$(BUILD)/vm_checkpoint.o: vm_checkpoint.c | $(BUILD)/xnd-restart.defs
-	$(CC) $(CFLAGS) \
-	$(shell cat $(BUILD)/xnd-restart.defs) \
-	-c $< -o $@
-
-$(BUILD)/libxnd.dylib: $(LIBXND_OBJS) | $(BUILD)
-	$(CXX) $(CXXFLAGS) -dynamiclib -fPIC -lz -o $@ $^
+libxnd-OBJS := $(call srcs-to-objs,libxnd)
+libxnd-FLAGS := -DLIBXND_INTERNAL=1
+libxnd-LDFLAGS := -dynamiclib -fPIC -lz
+$(BUILD)/vm-checkpoint.libxnd.o: vm-checkpoint.c | $(BUILD)/xnd-restart.d
+	$(CC) $(CFLAGS) $(libxnd-FLAGS) \
+	$(shell cat $(BUILD)/xnd-restart.d) -c $< -o $@
+$(BUILD)/libxnd.dylib: $(libxnd-OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(libxnd-LDFLAGS) -o $@ $^
 	dsymutil $@
 
-$(BUILD)/xnd_restart: $(XND_RESTART_OBJS) | $(BUILD)
+xnd-restart-OBJS := $(call srcs-to-objs,xnd-restart)
+$(BUILD)/xnd_restart: $(xnd-restart-OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -lz -o $@ $^
 	dsymutil $@
 
-$(BUILD)/xnd_launch: $(XND_LAUNCH_OBJS) | $(BUILD)
+xnd-launch-OBJS = $(call srcs-to-objs,xnd-launch)
+$(BUILD)/xnd_launch: $(xnd-launch-OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^
 	dsymutil $@
 
-$(BUILD)/xnd_print: $(XND_PRINT_OBJS) | $(BUILD)
+xnd-print-OBJS = $(call srcs-to-objs,xnd-print)
+$(BUILD)/xnd_print: $(xnd-print-OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -lz -o $@ $^
 	dsymutil $@
 
-$(BUILD)/xnd_command: $(XND_COMMAND_OBJS) | $(BUILD)
+xnd-command-OBJS = $(call srcs-to-objs,xnd-command)
+$(BUILD)/xnd_command: $(xnd-command-OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^
 	dsymutil $@
 
-$(BUILD)/xnd_coordinator: $(XND_COORD_OBJS) | $(BUILD)
+xnd-coordinator-OBJS = $(call srcs-to-objs,xnd-coordinator)
+$(BUILD)/xnd_coordinator: $(xnd-coordinator-OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $^
 	dsymutil $@
 
-$(BUILD)/xnd_macho_parse: $(XND_MACHO_PARSE_OBJS) | $(BUILD)
+xnd-macho-parse-OBJS = $(call srcs-to-objs,xnd-macho-parse)
+$(BUILD)/xnd_macho_parse: $(xnd-macho-parse-OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^
 	dsymutil $@
 
@@ -228,16 +264,16 @@ clean:
 	rm -f $(ALL) *.dylib *.o *.ckpt *.dat *.xnd
 	rm -f xnd_coordinator_v0 /tmp/xnd/*.log
 	rm -f $(BUILD)/segpatch $(BUILD)/xrcc
-	rm -f $(BUILD)/xnd-restart.defs
+	rm -f $(BUILD)/xnd-restart.d
 
 .PHONY: all clean test
 .INTERMEDIATE: \
-	$(LIBXND_OBJS) \
-	$(XND_RESTART_OBJS) \
-	$(XND_COORD_OBJS) \
-	$(XND_PRINT_OBJS) \
-	$(XND_MACHO_PARSE_OBJS) \
-	$(XND_LAUNCH_OBJS) \
-	$(XND_COMMAND_OBJS) \
+	$(libxnd-OBJS) \
+	$(xnd-restart-OBJS) \
+	$(xnd-coordinator-OBJS) \
+	$(xnd-print-OBJS) \
+	$(xnd-macho-parse-OBJS) \
+	$(xnd-launch-OBJS) \
+	$(xnd-command-OBJS) \
 	$(BUILD)/segpatch \
 	$(BUILD)/xrcc
