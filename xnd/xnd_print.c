@@ -9,7 +9,7 @@
 #include "xnd/xnd.h"
 #include "xnd/ckptfile.h"
 #include "xnd/pac.h"
-#include "xnd/vm_region.h"
+#include "xnd/vm-common.h"
 #include "xnd/util/compress.h"
 #include "xnd/util/path.h"
 #include "xnd/util/io.h"
@@ -33,35 +33,41 @@
 
 enum
 {
-  PRINT_USER_CONTEXT,
-  PRINT_TEXT_REGIONS,
-  PRINT_DATA_REGIONS,
-  PRINT_HEAP_REGIONS,
-  PRINT_STACK_REGIONS,
-  PRINT_OTHER_REGIONS
+  PRINT_USER_CONTEXT = 0,
+  PRINT_TEXT_REGIONS = 1,
+  PRINT_DATA_REGIONS = 2,
+  PRINT_HEAP_REGIONS = 3,
+  PRINT_STACK_REGIONS = 4,
+  PRINT_OTHER_REGIONS = 5,
 };
 
-static bool print_options[] = {
-  [PRINT_USER_CONTEXT] = true,  [PRINT_TEXT_REGIONS] = true,
-  [PRINT_DATA_REGIONS] = true,  [PRINT_HEAP_REGIONS] = true,
-  [PRINT_STACK_REGIONS] = true, [PRINT_OTHER_REGIONS] = true
-};
+static bool print_options[] =
+  {
+    [PRINT_USER_CONTEXT] = true,
+    [PRINT_TEXT_REGIONS] = true,
+    [PRINT_DATA_REGIONS] = true,
+    [PRINT_HEAP_REGIONS] = true,
+    [PRINT_STACK_REGIONS] = true,
+    [PRINT_OTHER_REGIONS] = true
+  };
 
-#define set_each_print_option(__bool)                                        \
-  do                                                                         \
-    {                                                                        \
-      for (uint __i = PRINT_USER_CONTEXT; __i <= PRINT_OTHER_REGIONS; __i++) \
-        print_options[__i] = (__bool);                                       \
-    }                                                                        \
-  while (0)
+#define set_each_print_option(b)                \
+  ((void)                                       \
+   ({                                           \
+     bool __b = (b);                            \
+     int __i = PRINT_USER_CONTEXT;              \
+     for (; __i <= PRINT_OTHER_REGIONS; __i++)  \
+       print_options[__i] = __b;                \
+   }))
 
-#define set_each_region_option(__bool)                                       \
-  do                                                                         \
-    {                                                                        \
-      for (uint __i = PRINT_TEXT_REGIONS; __i <= PRINT_OTHER_REGIONS; __i++) \
-        print_options[__i] = (__bool);                                       \
-    }                                                                        \
-  while (0)
+#define set_each_region_option(b)               \
+  ((void)                                       \
+   ({                                           \
+     bool __b = (b);                            \
+     int __i = PRINT_TEXT_REGIONS;              \
+     for (; __i <= PRINT_OTHER_REGIONS; __i++)  \
+       print_options[__i] = __b;                \
+   }))
 
 enum
 {
@@ -74,20 +80,25 @@ enum
   REGION_INHERITANCE
 };
 
-static bool vm_info_options[] = {
-  [REGION_START] = true,      [REGION_END] = true,
-  [REGION_SIZE] = true,       [REGION_PROTECTION] = true,
-  [REGION_SHARE_MODE] = true, [REGION_USER_TAG] = true,
-  [REGION_INHERITANCE] = true
-};
+static bool vm_info_options[] =
+  {
+    [REGION_START] = true,
+    [REGION_END] = true,
+    [REGION_SIZE] = true,
+    [REGION_PROTECTION] = true,
+    [REGION_SHARE_MODE] = true,
+    [REGION_USER_TAG] = true,
+    [REGION_INHERITANCE] = true
+  };
 
-#define set_each_vm_info_option(__bool)                               \
-  do                                                                  \
-    {                                                                 \
-      for (uint __i = REGION_START; __i <= REGION_INHERITANCE; __i++) \
-        vm_info_options[__i] = (__bool);                              \
-    }                                                                 \
-  while (0)
+#define set_each_vm_info_option(b)              \
+  ((void)                                       \
+   ({                                           \
+     bool __b = (b);                            \
+     int __i = REGION_START;                    \
+     for (; __i <= REGION_INHERITANCE; __i++)   \
+       vm_info_options[__i] = __b;              \
+   }))
 
 static const char *help =
     "OVERVIEW: xnd_print\n\n"
@@ -112,9 +123,8 @@ static void parse_region_options (char *);
 static void parse_region_info_options (char *);
 static void usage (void);
 
-static const char *vm_inherit_string (struct xnd_vm_region *);
-static const char *vm_share_mode_string (struct xnd_vm_region *);
-static const char *vm_user_tag_string (struct xnd_vm_region *);
+static const char *vm_share_mode_string (unsigned char);
+static const char *vm_user_tag_string (unsigned int);
 
 static int read_vm_region (int, struct xnd_vm_region *);
 static int read_ckpt (int, struct xnd_ckpt_header *, enum xnd_ckpt_entry *,
@@ -223,27 +233,9 @@ bad:
 }
 
 static const char *
-vm_inherit_string (struct xnd_vm_region *region)
+vm_share_mode_string (unsigned char share_mode)
 {
-  switch (region->inherit)
-    {
-    case VM_INHERIT_SHARE:
-      return "VM_INHERIT_SHARE";
-    case VM_INHERIT_COPY:
-      return "VM_INHERIT_COPY";
-    case VM_INHERIT_NONE:
-      return "VM_INHERIT_NONE";
-    case VM_INHERIT_DONATE_COPY:
-      return "VM_INHERIT_DONATE_COPY";
-    default:
-      __builtin_trap ();
-    }
-}
-
-static const char *
-vm_share_mode_string (struct xnd_vm_region *region)
-{
-  switch (region->mode)
+  switch (share_mode)
     {
     case SM_COW:
       return "SM_COW";
@@ -267,9 +259,9 @@ vm_share_mode_string (struct xnd_vm_region *region)
 }
 
 static const char *
-vm_user_tag_string (struct xnd_vm_region *region)
+vm_user_tag_string (unsigned int user_tag)
 {
-  switch (region->tag)
+  switch (user_tag)
     {
     case VM_MEMORY_MALLOC:
       return "VM_MEMORY_MALLOC";
@@ -309,8 +301,8 @@ vm_user_tag_string (struct xnd_vm_region *region)
       return "VM_MEMORY_DYLD_MALLOC";
     case VM_MEMORY_LIBDISPATCH:
       return "VM_MEMORY_LIBDISPATCH";
-    case VM_MEMORY_RESTART_STACK:
-      return "VM_MEMORY_RESTART_STACK";
+    case XND_VM_USER_TAG:
+      return "XND_VM_USER_TAG";
     default:
       return "NIL";
     }
@@ -322,15 +314,11 @@ read_vm_region (int fd, struct xnd_vm_region *region)
   int ret;
   off_t off;
 
-  if (ONLY_RESTORE_DIRTY_PAGES (region) && region->dirty_only)
-    {
-      off = sizeof (struct xnd_vm_page) + VM_PAGE_SIZE;
-      off *= region->pages_dirtied;
-    }
+  if (DIRTY_PAGE_ONLY_P (region) && region->dirty_only)
+    off = (sizeof (struct xnd_vm_page) + VM_PAGE_SIZE)
+      * (region->pages_dirtied + region->pages_swapped_out);
   else
-    {
-      off = region->size;
-    }
+    off = region->size;
 
   ret = (lseek (fd, off, SEEK_CUR) == -1 ? -1 : 0);
   return ret;
@@ -400,13 +388,9 @@ static bool
 skip_vm_region (struct xnd_vm_region *region)
 {
   if (region->prot == VM_PROT_NONE)
-    {
-      if (print_options[PRINT_OTHER_REGIONS])
-        return false;
-      return true;
-    }
+    return ! print_options[PRINT_OTHER_REGIONS];
 
-  switch (region->tag)
+  switch (region->user_tag)
     {
     case VM_MEMORY_MALLOC:
     case VM_MEMORY_MALLOC_SMALL:
@@ -418,13 +402,9 @@ skip_vm_region (struct xnd_vm_region *region)
     case VM_MEMORY_MALLOC_NANO:
     case VM_MEMORY_MALLOC_MEDIUM:
     case VM_MEMORY_MALLOC_PROB_GUARD:
-      if (print_options[PRINT_HEAP_REGIONS])
-        return false;
-      return true;
+      return ! print_options[PRINT_HEAP_REGIONS];
     case VM_MEMORY_STACK:
-      if (print_options[PRINT_STACK_REGIONS])
-        return false;
-      return true;
+      return ! print_options[PRINT_STACK_REGIONS];
     case VM_MEMORY_SBRK:
     case VM_MEMORY_REALLOC:
     case VM_MEMORY_GUARD:
@@ -433,38 +413,19 @@ skip_vm_region (struct xnd_vm_region *region)
     case VM_MEMORY_DYLD:
     case VM_MEMORY_DYLD_MALLOC:
     case VM_MEMORY_LIBDISPATCH:
-      if (print_options[PRINT_OTHER_REGIONS])
-        return false;
-      return true;
+      return ! print_options[PRINT_OTHER_REGIONS];
     default:
       break;
     }
 
-  if (region->mode == SM_EMPTY)
-    {
-      if (print_options[PRINT_OTHER_REGIONS])
-        return false;
-      return true;
-    }
+  if (region->share_mode == SM_EMPTY)
+    return ! print_options[PRINT_OTHER_REGIONS];
+  if (region->prot == (VM_PROT_READ | VM_PROT_EXECUTE))
+    return ! print_options[PRINT_TEXT_REGIONS];
+  if (region->share_mode == SM_COW || region->share_mode == SM_PRIVATE)
+    return ! print_options[PRINT_DATA_REGIONS];
 
-  if (region->prot == (VM_PROT_EXECUTE | VM_PROT_READ))
-    {
-      if (print_options[PRINT_TEXT_REGIONS])
-        return false;
-      return true;
-    }
-
-  if (region->mode == SM_COW || region->mode == SM_PRIVATE)
-    {
-      if (print_options[PRINT_DATA_REGIONS])
-        return false;
-      return true;
-    }
-
-  if (print_options[PRINT_OTHER_REGIONS])
-    return false;
-
-  return true;
+  return ! print_options[PRINT_OTHER_REGIONS];
 }
 
 static void
@@ -504,34 +465,32 @@ print_ckpt_header (struct xnd_ckpt_header *header)
           "   dyld shared cache end: 0x%016lx\n"
           "  dyld shared cache size: %zu\n"
           "  dyld shared cache uuid: %s\n",
-          header->magic, header->xnd_pid, header->xnd_ppid, header->xnd_pgid,
-          header->pid, header->ppid, header->pgid, header->sid,
-          header->task_self, header->host_self, header->num_peers,
-          root_of_tree, header->entry_count, header->region_count,
-          dyld_cache_base, dyld_cache_end, dyld_cache_size, dyld_cache_uuid);
+          header->magic, header->xnd_pid, header->xnd_ppid,
+          header->xnd_pgid, header->pid, header->ppid, header->pgid,
+          header->sid, header->task_self, header->host_self,
+          header->num_peers, root_of_tree, header->entry_count,
+          header->region_count, dyld_cache_base, dyld_cache_end,
+          dyld_cache_size, dyld_cache_uuid);
   printf ("*************************************************\n");
 }
 
 static void
-print_vm_regions (struct xnd_vm_region *regions, u32 nregions)
+print_vm_regions (struct xnd_vm_region *regions, uint32_t nregions)
 {
-  size_t tmp, bytes = 0;
+  size_t size, bytes = 0;
   struct xnd_vm_region *it;
   const struct xnd_vm_region *end = regions + nregions;
 
-  for (it = regions; it != end; it++)
+  for (it = regions; it != end; it++, bytes += size)
     {
-      if (ONLY_RESTORE_DIRTY_PAGES (it) && it->dirty_only)
-        {
-          tmp = sizeof (struct xnd_vm_page) + VM_PAGE_SIZE;
-          tmp *= it->pages_dirtied;
-        }
+      size = sizeof (struct xnd_vm_region);
+      if (DIRTY_PAGE_ONLY_P (it) && it->dirty_only)
+        /* Memory used per checkpointed page multiplied by the
+           number of pages saved for the current region. */
+        size += ((sizeof (struct xnd_vm_page) + VM_PAGE_SIZE)
+                 * (it->pages_dirtied + it->pages_swapped_out));
       else
-        {
-          tmp = it->size;
-        }
-      tmp += sizeof (struct xnd_vm_region);
-      bytes += tmp;
+        size += it->size;
     }
 
   printf ("********** Checkpointed Memory Regions **********\n");
@@ -542,30 +501,32 @@ print_vm_regions (struct xnd_vm_region *regions, u32 nregions)
     {
       if (skip_vm_region (it))
         continue;
-      if (ONLY_RESTORE_DIRTY_PAGES (it) && it->dirty_only)
-        {
-          tmp = sizeof (struct xnd_vm_page) + VM_PAGE_SIZE;
-          tmp *= it->pages_dirtied;
-        }
+
+      size = sizeof (struct xnd_vm_region);
+      if (DIRTY_PAGE_ONLY_P (it) && it->dirty_only)
+        size += ((sizeof (struct xnd_vm_page) + VM_PAGE_SIZE)
+                 * (it->pages_dirtied + it->pages_swapped_out));
       else
-        {
-          tmp = it->size;
-        }
-      tmp += sizeof (struct xnd_vm_region);
+        size += it->size;
+
       printf ("\tMemory region #%u\n", (u32) (it - regions));
-      printf ("\t       start=%p\n"
-              "\t         end=%p\n"
-              "\t        size=%zu\n"
-              "\t        prot=%s/%s\n"
-              "\t        mode=%s\n"
-              "\t         tag=%s\n"
-              "\t     inherit=%s\n"
-              "\t dirty pages=%u\n"
-              "\t total bytes=%zu (in checkpoint image)\n\n",
-              it->start, (void *) ((uintptr_t) it->start + it->size), it->size,
-              VM_PROT_STRING (it->prot), VM_PROT_STRING (it->max_prot),
-              vm_share_mode_string (it), vm_user_tag_string (it),
-              vm_inherit_string (it), it->pages_dirtied, bytes);
+      printf ("\t         start=%p\n"
+              "\t           end=%p\n"
+              "\t          size=%zu\n"
+              "\t          prot=%s/%s\n"
+              "\t          mode=%s\n"
+              "\t           tag=%s\n"
+              "\t       inherit=%s\n"
+              "\t   pages dirty=%u\n"
+              "\t pages swapped=%u\n"
+              "\t   total bytes=%zu (in checkpoint image)\n\n",
+              (void *) it->addr, (void *) (it->addr + it->size),
+              (size_t) it->size, VM_PROT_STRING (it->prot),
+              VM_PROT_STRING (it->max_prot),
+              vm_share_mode_string (it->share_mode),
+              vm_user_tag_string (it->user_tag),
+              vm_inherit_string (it->inherit),
+              it->pages_dirtied, it->pages_swapped_out, size);
     }
   printf ("*************************************************\n");
 }
@@ -627,9 +588,7 @@ parse_region_options (char *options)
       return;
     }
   else
-    {
-      set_each_region_option (false);
-    }
+    set_each_region_option (false);
 
   if (strstr (options, "heap"))
     print_options[PRINT_HEAP_REGIONS] = true;
@@ -650,9 +609,7 @@ parse_region_info_options (char *options)
       return;
     }
   else
-    {
-      set_each_vm_info_option (false);
-    }
+    set_each_vm_info_option (false);
 
   if (strstr (options, "start"))
     vm_info_options[REGION_START] = true;
