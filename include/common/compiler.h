@@ -190,7 +190,7 @@
 
 /* Ignores qualifiers */
 #define xnd_same_type(a, b) \
-  __builtin_types_compatible_p (typeof (a), typeof (b))
+  __builtin_types_compatible_p (a, b)
 
 /* pointer_type_class = 5, array_type_class = 14 */
 #ifndef pointer_type_class
@@ -204,12 +204,14 @@
   (__builtin_classify_type (x) == pointer_type_class \
    || __builtin_classify_type (x) == array_type_class)
 
-#define xnd_is_pointer(p) \
-  (xnd_is_array_or_pointer (p) && xnd_same_type ((p), &(p)[0]))
-#define xnd_is_array(a) \
-  (xnd_is_array_or_pointer (a) && !xnd_same_type ((a), &(a)[0]))
+#define xnd_is_pointer(p)                                   \
+  (xnd_is_array_or_pointer (p)                              \
+   && xnd_same_type (__typeof__ (p), __typeof__ (&(p)[0])))
+#define xnd_is_array(a)                                       \
+  (xnd_is_array_or_pointer (a)                                \
+   && ! xnd_same_type (__typeof__ (a), __typeof__ (&(a)[0])))
 #define xnd_must_be_array(a) \
-  _Static_assert (xnd_is_array (a), #a " is not an array")
+  static_assert (xnd_is_array (a), #a " is not an array")
 
 #define xnd_is_signed(x)   ((__typeof__ (x)) (-1) < (__typeof__ (x)) (1))
 #define xnd_is_unsigned(x) (!xnd_is_signed (x))
