@@ -6,19 +6,20 @@
 #include "xnd/virtual_id_table.h"
 #include <sys/types.h>
 
-#ifdef __cplusplus
-extern "C"
-{
-#endif /* __cplusplus */
+__BEGIN_DECLS
 
-  void pid_table_init_pid_info (void);
-  void pid_table_postrestart (void);
-  void pid_table_atfork_prepare (void);
-  void pid_table_atfork_child (void);
-  void pid_table_atfork_parent (void);
-  void pid_table_atfork_failed (void);
+extern pid_t _real_pid;
+extern pid_t _virt_pid;
+extern pid_t _real_ppid;
+extern pid_t _virt_ppid;
 
-#ifdef __cplusplus
-}
-#endif /* __cplusplus */
+void pid_table_init_pid_info (void);
+void pid_table_postrestart (void);
+void pid_table_atfork_prepare (void);
+void pid_table_atfork_child (void);
+void pid_table_atfork_parent (void);
+void pid_table_atfork_failed (void);
+
+__END_DECLS
+
 #endif /* VIRTUAL_PID_TABLE_H */
