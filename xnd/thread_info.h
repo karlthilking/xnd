@@ -42,7 +42,8 @@ struct thread_info
 {
   /* Thread identity */
   pthread_t ti_self;
-  mach_port_t ti_kport;
+  mach_port_t ti_uport; /* userspace/virtual thread port */
+  mach_port_t ti_kport; /* kernel thread port */
   uint64_t ti_tid;
 
   void *(*ti_start) (void *);
@@ -134,11 +135,12 @@ void *thread_restart (void *) __noreturn;
 void thread_reap (struct thread_info *);
 void thread_exit (void *) __noreturn;
 void thread_sighandler (int, siginfo_t *, void *);
-void thread_suspend_safe (void);
 
 struct thread_info *thread_init (void *(*) (void *), void *);
 struct thread_info *thread_self (void);
 struct thread_info *thread_from_pthread_acquire_ref (pthread_t);
+
+mach_port_t thread_user_to_kern (mach_port_t);
 
 const char *const thread_state_string (enum thread_state) __cold;
 

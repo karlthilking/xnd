@@ -18,6 +18,7 @@
 #include "pac.h"
 #include "tls.h"
 #include "workq.h"
+#include "thread-port.h"
 #include "common/time.h"
 #include "util/env.h"
 #include "util/log.h"
@@ -31,6 +32,7 @@ static inline void thread_list_add_unlocked (void);
 static void thread_list_add (void);
 static void thread_list_remove (struct thread_info *);
 
+static bool thread_exited (struct thread_info *);
 static bool thread_reapable (struct thread_info *);
 static void thread_fini (void *);
 static void thread_barrier (void);
@@ -60,6 +62,9 @@ static void raise_pending_signals (void);
 static inline bool try_suspend_threads (int, int *);
 static void suspend_threads (void);
 static void restore_threads (void);
+static void thread_ports_restore (void);
+static void thread_port_reserve (struct thread_info *);
+static void thread_port_insert (struct thread_info *);
 static void wait_for_exiting_threads (void);
 static void prewake_joiner_threads (void);
 
@@ -106,7 +111,7 @@ thread_list_init (void)
 
   myself = _main_thread;
   myself->ti_self = pthread_self ();
-  myself->ti_kport = mach_thread_self ();
+  myself->ti_uport = myself->ti_kport = mach_thread_self ();
   myself->ti_tid = __thread_selfid ();
   myself->ti_state = TS_RUNNING;
 
@@ -252,16 +257,22 @@ thread_list_atfork_child (void)
 	 * Release all thread descriptor locks, and free each
 	 * thread descriptor and any associated resources.
 	 */
+  /* Port names are the parent's and mean nothing in the child, so
+     don't let thread_reap deallocate them. The same goes for the
+     thread port table. */
   TAILQ_FOREACH_SAFE (t, &thread_list, ti_entry, next)
     {
       xpthread_mutex_unlock (&t->ti_lock);
+      t->ti_kport = MACH_PORT_NULL;
       thread_reap (t);
     }
   TAILQ_FOREACH_SAFE (t, &zombie_list, ti_entry, next)
     {
       xpthread_mutex_unlock (&t->ti_lock);
+      t->ti_kport = MACH_PORT_NULL;
       thread_reap (t);
     }
+  tport_tbl_free ();
 
   xpthread_mutex_unlock (&ckpt_thread.ti_lock);
   xpthread_mutex_unlock (&ckpt_mtx);
@@ -454,6 +465,26 @@ thread_init (void *(*start_routine) (void *), void *arg)
 }
 
 static bool
+thread_exited (struct thread_info *t)
+{
+  kern_return_t kr;
+  mach_port_type_t type;
+  bool exited = false;
+
+  if (MACH_PORT_VALID (t->ti_kport))
+    {
+      /* Check if port type has MACH_PORT_TYPE_DEAD_NAME set. */
+      kr = mach_port_type (mach_task_self (), t->ti_kport, &type);
+      if (kr != KERN_SUCCESS || (type & MACH_PORT_TYPE_DEAD_NAME) != 0)
+        exited = true;
+    }
+  else
+    exited = true;
+
+  return exited;
+}
+
+static bool
 thread_reapable (struct thread_info *t)
 {
   uint16_t ref;
@@ -479,30 +510,35 @@ thread_reapable (struct thread_info *t)
               pthread_mutex_unlock (&t->ti_lock);
             }
         }
-      reapable = !(joinable || has_joiner || ref > 0);
+      /* Reapable iff the thread exited, is not joinable or being joined,
+         and no other threads hold a reference to this thread. */
+      reapable = thread_exited (t) && !(joinable || has_joiner || ref > 0);
       break;
     case TS_RECLAIMED:
-      reapable = (ref == 0);
+      /* Thread exited and no other references held for this thread. */
+      reapable = thread_exited (t) && ref == 0;
       break;
     default:
       reapable = false;
       break;
     }
 
-  /* Reclaimed threads without a reference can be freed. Zombie
-     threads without a reference can be freed iff they are not
-     joinable (detached or workqueue thread). */
   return reapable;
 }
 
-/*
- * thread_reap:
- *  Free all resources associated with this thread. thread_reap should
- *  be called once a thread has exited and been joined by another thread.
- */
+/* Free all resources associated with this thread. thread_reap should
+   be called once a thread has exited and no other thread requires
+   its resources (e.g. a joiner thread). */
 void
 thread_reap (struct thread_info *t)
 {
+  /* Drop the reference to the thread port taken by mach_thread_self ()
+     when ti_kport was set. Holding it until now keeps the name from
+     being reused after the thread exits (it becomes a dead name), so
+     __pthread_kill (ti_kport, 0) reports ESRCH. */
+  if (MACH_PORT_VALID (t->ti_kport))
+    mach_port_deallocate (mach_task_self (), t->ti_kport);
+
   xpthread_mutex_destroy (&t->ti_lock);
   xpthread_cond_destroy (&t->ti_cond);
   free (t);
@@ -687,7 +723,7 @@ ckpt_thread_work (void *arg)
   xnd_tlv_init ();
   myself = &ckpt_thread;
   myself->ti_self = pthread_self ();
-  myself->ti_kport = mach_thread_self ();
+  myself->ti_uport = myself->ti_kport = mach_thread_self ();
   myself->ti_tid = __thread_selfid ();
 
   /* Signal to main thread that initialization is finished and
@@ -732,8 +768,9 @@ ckpt_thread_work (void *arg)
       myself = &ckpt_thread;
       myself->ti_self = pthread_self ();
 #endif
-      myself->ti_kport = mach_thread_self ();
 
+      myself->ti_kport = mach_thread_self ();
+      thread_ports_restore ();
       xnd_postrestart_late ();
       restore_threads ();
       workq_restore ();
@@ -1243,7 +1280,7 @@ thread_start (void *arg)
   myself = (struct thread_info *) arg;
 
   myself->ti_self = pthread_self ();
-  myself->ti_kport = mach_thread_self ();
+  myself->ti_uport = myself->ti_kport = mach_thread_self ();
   myself->ti_tid = __thread_selfid ();
 
   xpthread_setspecific (thread_self_key, myself);
@@ -1296,7 +1333,7 @@ thread_restart (void *thread)
 #endif
 
   myself->ti_kport = mach_thread_self ();
-
+  thread_port_insert (t);
   thread_restore_sig_state ();
   thread_barrier ();
   thread_restore_context ();
@@ -1343,8 +1380,9 @@ thread_restore_tls (struct thread_info *t)
   self = tsd_getspecific (__TSD_THREAD_SELF);
   self->__cleanup_stack = t->ti_cleanup;
 
-  /* Refresh thread mach port */
-  tsd_setspecific (__TSD_MACH_THREAD_SELF, mach_thread_self ());
+  /* Verify that __TSD_MACH_THREAD_SELF still holds the old thread
+     port from before restart. */
+  xnd_assert (tsd_getspecific (__TSD_MACH_THREAD_SELF) == t->ti_uport);
 
   /* Zero out other thread-specific mach ports so that can be
      re-initialized lazily.
