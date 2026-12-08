@@ -24,10 +24,10 @@ OMP-CFLAGS = -Xpreprocessor -fopenmp -I$(OMP-INCLUDE)
 OMP-LDFLAGS = -lomp -L$(OMP-LIB)
 
 TESTS := \
-	01_conjugate_gradient \
-	02_heat_diffusion \
-	03_nbody \
-	04_jacobi \
+	01-conjugate-gradient \
+	02-heat-diffusion \
+	03-nbody \
+	04-jacobi \
 	06-swift-await \
 	07-swift-task-sleep \
 	08-dispatch-apply \
@@ -56,11 +56,11 @@ $(BUILD)/09-workq-kevent: $(workq-kevent-OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^
 	dsymutil $@
 
-heat-diffusion-SRCS = 02_heat_diffusion.c
+heat-diffusion-SRCS = 02-heat-diffusion.c
 heat-diffusion-OBJS = $(call srcs-to-objs,heat-diffusion)
 $(BUILD)/%.heat-diffusion.o: %.c | $(BUILD)
 	$(CC) $(CFLAGS) $(OMP-CFLAGS) -c $< -o $@
-$(BUILD)/02_heat_diffusion: $(heat-diffusion-OBJS) | $(BUILD)
+$(BUILD)/02-heat-diffusion: $(heat-diffusion-OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) $(OMP-LDFLAGS) -o $@ $^
 
 $(BUILD)/%: %.c | $(BUILD)
