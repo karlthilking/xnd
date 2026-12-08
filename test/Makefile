@@ -32,7 +32,8 @@ TESTS := \
 	07-swift-task-sleep \
 	08-dispatch-apply \
 	09-workq-kevent \
-	10-sigsuspend
+	10-sigsuspend \
+	11-cpp-async
 
 DIRS = xnd xnd/synch support include test
 VPATH = $(addprefix $(XND-ROOT)/,$(DIRS))

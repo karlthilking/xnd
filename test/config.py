@@ -27,6 +27,7 @@ TESTS = (
     "workq-kevent-qos",
     "workq-kevent64",
     "sigsuspend",
+    "cpp-async"
 )
 
 XND_EXECUTABLES = ("xnd_launch", "xnd_restart", "xnd_command")
@@ -130,6 +131,12 @@ CONFIG = {
       "path" : str (BIN / "10-sigsuspend"),
       "input" : None,
       "args" : ["7500000"],
+    },
+    "cpp-async" : {
+      "name" : "C++ std::async",
+      "path" : str (BIN / "11-cpp-async"),
+      "input" : None,
+      "args" : ["-i", "100"],
     },
 }
 
