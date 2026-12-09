@@ -17,14 +17,10 @@
 #include "util/compress.h"
 #include "common/xunistd.h"
 
-/* Consider page as modified if it is resident and dirty, or if the
-   page was swapped out (possibly modified, but kernel won't set
-   VM_PAGE_QUERY_PAGE_DIRTY because the page is not resident). */
-#define VM_PAGE_MODIFIED(x) \
-  (((x) & VM_PAGE_QUERY_PAGE_DIRTY) != 0 \
-   || ((x) & VM_PAGE_QUERY_PAGE_PAGED_OUT) != 0)
-
 static inline int write_vm_page (int, struct xnd_vm_page *);
+static int write_vm_dirty_page_range (int, mach_vm_address_t, unsigned int,
+                                      unsigned int *, unsigned int *)
+  __nonnull__ ((4, 5)) __noinline;
 static int write_vm_region_dirty (int, struct xnd_vm_region *);
 static int write_vm_region_all_pages (int, struct xnd_vm_region *);
 
@@ -56,72 +52,147 @@ write_vm_page (int fd, struct xnd_vm_page *page)
   return ret;
 }
 
+__noinline
+static int
+write_vm_dirty_page_range (int fd, mach_vm_address_t addr,
+                           unsigned int npages,
+                           unsigned int *pages_dirtied,
+                           unsigned int *pages_swapped_out)
+{
+  int *vec;
+  kern_return_t kr;
+  struct xnd_vm_page page;
+  unsigned int ndirty = 0, nswapped = 0;
+  mach_vm_size_t count = npages, size = npages * VM_PAGE_SIZE;
+
+  /* Allocate buffer large enough to query all pages in [start,end)
+     with mach_vm_page_range_query. */
+  vec = alloca (npages * sizeof (int));
+
+  kr = mach_vm_page_range_query (mach_task_self (), addr, size,
+                                 (mach_vm_address_t) vec,
+                                 (mach_vm_size_t *) &count);
+  if (kr != KERN_SUCCESS)
+    {
+      xnd_error ("mach_vm_page_range_query: %s\n", mach_error_string (kr));
+      return -1;
+    }
+
+  /* count is an in/out parameter to mach_vm_page_range_query; Ensure
+     that the kernel returned query information for all pages. */
+  xnd_assert (count == npages);
+
+  for (unsigned int k = 0; k < npages; k++)
+    {
+      bool write_page = false;
+      if ((vec[k] & VM_PAGE_QUERY_PAGE_DIRTY) != 0)
+        {
+          /* Dirty and paged out should be mutually exclusive. */
+          xnd_assert ((vec[k] & VM_PAGE_QUERY_PAGE_PAGED_OUT) == 0);
+          ndirty++;
+          write_page = true;
+        }
+      else if ((vec[k] & VM_PAGE_QUERY_PAGE_PAGED_OUT) != 0)
+        {
+          nswapped++;
+          write_page = true;
+        }
+      if (write_page)
+        {
+          /* Serialize the page struct and page contents if the kernel
+             returned that the page was dirty or paged out. */
+          page.offset = k * VM_PAGE_SIZE;
+          page.addr = addr + page.offset;
+          if (write_vm_page (fd, &page) != 0)
+            return -1;
+        }
+    }
+
+  *pages_dirtied = ndirty;
+  *pages_swapped_out = nswapped;
+
+  return 0;
+}
+
 /* Serialize xnd_vm_region struct and vm page contents for pages
    within the region that have been modified. Pages that have not
    been modified are not saved. */
 static int
 write_vm_region_dirty (int fd, struct xnd_vm_region *region)
 {
-  int *vec;
-  kern_return_t kr;
+  int ret = 0;
   ssize_t bytes;
-  size_t vec_len;
-  struct xnd_vm_page page;
-  unsigned int npages, nsaved, pages_dirty = 0, pages_paged_out = 0;
+  long seek_before, seek_after;
+  unsigned int ndirty, nswapped;
 
   if ((region->prot & VM_PROT_EXECUTE) != 0)
     XND_VM_ERROR ("Region is executable", region);
-
-  xnd_assert ((region->size % VM_PAGE_SIZE) == 0);
-
-  /* Allocate buffer large enough to query every page in the
-     current VM region. */
-  vec_len = region->size / VM_PAGE_SIZE;
-  vec = alloca (vec_len * sizeof (int));
-
-  kr = mach_vm_page_range_query (mach_task_self (), region->addr,
-                                 region->size, (mach_vm_address_t) vec,
-                                 (mach_vm_size_t *) &vec_len);
-  if (kr != KERN_SUCCESS)
+  if ((region->prot & VM_PROT_READ) == 0)
     {
-      /* mach_vm_page_range_query failed */
-      xnd_error ("mach_vm_page_range_query: %s\n", mach_error_string (kr));
-      return -1;
-    }
-
-  xnd_assert (vec_len == region->size / VM_PAGE_SIZE);
-  for (size_t i = 0; i < vec_len; i++)
-    {
-      if ((vec[i] & VM_PAGE_QUERY_PAGE_DIRTY) != 0)
-        pages_dirty++;
-      if ((vec[i] & VM_PAGE_QUERY_PAGE_PAGED_OUT) != 0)
-        pages_paged_out++;
-    }
-
-  region->pages_dirtied = pages_dirty;
-  region->pages_swapped_out = pages_paged_out;
-
-  bytes = writeall (fd, region, sizeof (*region));
-  if (bytes != sizeof (*region))
-    return -1;
-
-  /* Save all dirty or swapped out pages. */
-  nsaved = 0;
-  npages = pages_dirty + pages_paged_out;
-  for (size_t i = 0; i < vec_len && nsaved < npages; i++)
-    {
-      if (VM_PAGE_MODIFIED (vec[i]))
+      /* Make the region readable. */
+      vm_prot_t prot = region->prot | VM_PROT_READ;
+      if (xnd_vm_region_protect (region, false, prot) != 0)
         {
-          nsaved++;
-          page.offset = i * VM_PAGE_SIZE;
-          page.addr = region->addr + page.offset;
-          if (write_vm_page (fd, &page) != 0)
-            return -1;
+          XND_VM_ERROR ("Failed to make region readable", region);
+          return -1;
         }
     }
 
-  xnd_assert (nsaved == npages);
-  return 0;
+  xnd_assert ((region->size % VM_PAGE_SIZE) == 0);
+
+  /* Save current offset into checkpoint file and write the region
+     structure. Before returning, seek back to this saved offset so
+     pages_dirtied and pages_swapped_out can be updated. */
+  seek_after = seek_before = xlseek (fd, 0, SEEK_CUR);
+  bytes = writeall (fd, region, sizeof (*region));
+  if (bytes != sizeof (*region))
+    {
+      ret = -1;
+      goto out;
+    }
+
+  seek_after += sizeof (*region);
+  region->pages_dirtied = 0;
+  region->pages_swapped_out = 0;
+
+  /* Let write_vm_dirty_page_range handle at most 1024 pages at time,
+     limiting its alloca usage to 4096 bytes. */
+  const size_t page_step = 1024;
+  const size_t page_total = region->size / VM_PAGE_SIZE;
+  for (size_t i = 0; i < page_total; i += page_step)
+    {
+      unsigned int n = min (page_step, page_total - i);
+      mach_vm_address_t addr = region->addr + i * VM_PAGE_SIZE;
+
+      ret = write_vm_dirty_page_range (fd, addr, n, &ndirty, &nswapped);
+      if (ret != 0)
+        goto out;
+
+      region->pages_dirtied += ndirty;
+      region->pages_swapped_out += nswapped;
+
+      seek_after += (sizeof (struct xnd_vm_page) + VM_PAGE_SIZE)
+        * (ndirty + nswapped);
+    }
+
+  /* Restore file offset where the xnd_vm_region was first serialized
+     in order to update pages_dirtied and pages_swapped_out. */
+  xlseek (fd, seek_before, SEEK_SET);
+  bytes = writeall (fd, region, sizeof (*region));
+  if (bytes != sizeof (*region))
+    ret = -1;
+
+ out:
+  if ((region->prot & VM_PROT_READ) == 0)
+    {
+      /* If region was made temporarily readable, restore its
+         protections from before we made it readable. */
+      if (xnd_vm_region_protect (region, false, region->prot) != 0)
+        XND_VM_ERROR ("Failed to restore region protection", region);
+    }
+
+  xlseek (fd, seek_after, SEEK_SET);
+  return ret;
 }
 
 /* Attempt to write the contents of each page within the given
@@ -164,19 +235,26 @@ write_vm_region (int fd, struct xnd_vm_region *region)
   int npages, ret = 0;
   const mach_vm_size_t region_size = region->size;
 
-  if (DIRTY_PAGE_ONLY_P (region))
+  if ((region->zero_filled = zerofill_region_p (region)))
+    {
+      /* For zero-filled regions, serialize the xnd_vm_region struct
+         only; No data has to be serialized. */
+      bytes = writeall (fd, region, sizeof (*region));
+      return bytes == sizeof (*region) ? 0 : -1;
+    }
+
+  if ((region->dirty_only = dirty_page_only_p (region)))
     {
       /* Save only dirty pages for the current memory region if
          the size that would be used to save dirty pages is less than
          size required to save the entire region. */
-      size_t cost = (region->pages_dirtied + region->pages_swapped_out)
-        * (sizeof (struct xnd_vm_page) + VM_PAGE_SIZE);
+      const size_t cost = (sizeof (struct xnd_vm_page) + VM_PAGE_SIZE)
+        * (region->pages_dirtied + region->pages_swapped_out);
       if (cost < region->size + sizeof (*region))
-        {
-          region->dirty_only = true;
-          return write_vm_region_dirty (fd, region);
-        }
-      region->dirty_only = false;
+        return write_vm_region_dirty (fd, region);
+
+      /* Override decision to only saved dirty pages. */
+      region->dirty_only = 0;
     }
 
   /* Save the current file position in order to correct serialized

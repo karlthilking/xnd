@@ -101,8 +101,9 @@ xnd_vm_should_ckpt_region (struct xnd_vm_region *region)
   if (__PAGEZERO_REGION (region->addr, region->size))
     return false;
 
-  /* Permanent guard region */
-  if (region->max_prot == VM_PROT_NONE)
+  /* Skip permanent, kernel-managed guard regions. */
+  if (region->user_tag == VM_MEMORY_GUARD
+      || region->max_prot == VM_PROT_NONE)
     return false;
 
   /* VM region is from xnd_restart_internal; Should be skipped. */
@@ -121,8 +122,6 @@ xnd_vm_should_ckpt_region (struct xnd_vm_region *region)
 
   switch (region->user_tag)
     {
-    case VM_MEMORY_REALLOC:
-    case VM_MEMORY_GUARD:
     case VM_MEMORY_SHARED_PMAP:
     case VM_MEMORY_UNSHARED_PMAP:
       return false;

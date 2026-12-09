@@ -3,6 +3,7 @@ BUILD = bin
 
 CC = clang
 CXX = clang++
+GHC = ghc
 SWIFTC = swiftc
 
 INCLUDE-DIRS = \
@@ -33,7 +34,8 @@ TESTS := \
 	08-dispatch-apply \
 	09-workq-kevent \
 	10-sigsuspend \
-	11-cpp-async
+	11-cpp-async \
+	12-haskell-collatz
 
 DIRS = xnd xnd/synch support include test
 VPATH = $(addprefix $(XND-ROOT)/,$(DIRS))
@@ -62,6 +64,9 @@ $(BUILD)/%.heat-diffusion.o: %.c | $(BUILD)
 	$(CC) $(CFLAGS) $(OMP-CFLAGS) -c $< -o $@
 $(BUILD)/02-heat-diffusion: $(heat-diffusion-OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) $(OMP-LDFLAGS) -o $@ $^
+
+$(BUILD)/%: %.hs | $(BUILD)
+	$(GHC) -o $@ $<
 
 $(BUILD)/%: %.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $<

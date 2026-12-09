@@ -32,9 +32,13 @@ struct xnd_vm_region
   vm_behavior_t behavior;
   unsigned char share_mode;
   unsigned int user_tag;
+  unsigned int pages_resident;
   unsigned int pages_dirtied;
   unsigned int pages_swapped_out;
-  bool dirty_only;
+  uint8_t dirty_only : 1,
+    zero_filled : 1,
+    file_backed : 1,
+    unused : 5;
 };
 
 struct xnd_vm_page
@@ -81,20 +85,60 @@ struct xnd_vm_page
   ((uintptr_t) (ptr) >= (uintptr_t) (start) \
    && (uintptr_t) (ptr) < (uintptr_t) (end))
 
-/* Evalutes to true if saving/restoring only dirty pages for the
-   given VM region should be considered. This includes regions in
-   the dyld shared cache and libmalloc arena regions. */
-#define DIRTY_PAGE_ONLY_P(region)                               \
-  ((bool)                                                       \
-   ({                                                           \
-     struct xnd_vm_region *__region = (region);                 \
-     DYLD_SHARED_CACHE_REGION (__region->addr, __region->size)  \
-       || __region->user_tag == VM_MEMORY_MALLOC_NANO           \
-       || __region->user_tag == VM_MEMORY_MALLOC_TINY           \
-       || __region->user_tag == VM_MEMORY_MALLOC_SMALL          \
-       || __region->user_tag == VM_MEMORY_MALLOC_MEDIUM         \
-       || __region->user_tag == VM_MEMORY_MALLOC_LARGE;         \
-   }))
+/* Returns true if it is safe to only save/restore dirty pages from the
+   given region, in order to optimize checkpoint file size. */
+static inline bool
+dirty_page_only_p (struct xnd_vm_region *region)
+{
+  /* dyld shared cache regions will be mapped by dyld when the restart
+     program is loaded, so only dirty pages need to be restored. */
+  if (DYLD_SHARED_CACHE_REGION (region->addr, region->size))
+    return true;
+
+  if (region->user_tag == VM_MEMORY_REALLOC)
+    return true;
+
+  /* Non-dirty pages in libmalloc arena regions can come back as
+     zero-filled memory on restart. */
+  if (region->user_tag == VM_MEMORY_MALLOC_NANO
+      || region->user_tag == VM_MEMORY_MALLOC_TINY
+      || region->user_tag == VM_MEMORY_MALLOC_SMALL
+      || region->user_tag == VM_MEMORY_MALLOC_MEDIUM
+      || region->user_tag == VM_MEMORY_MALLOC_LARGE
+      || region->user_tag == VM_MEMORY_MALLOC_LARGE_REUSABLE
+      || region->user_tag == VM_MEMORY_MALLOC_LARGE_REUSED
+      || region->user_tag == VM_MEMORY_MALLOC_HUGE)
+    return true;
+
+  /* For libmalloc memory regions used for metadata/bookkeeping, it is
+     only necessary to restore dirty pages as long as the region
+     writable. */
+  if (region->user_tag == VM_MEMORY_MALLOC
+      && (region->prot & VM_PROT_WRITE) != 0)
+    return true;
+
+  /* Only dirty pages need to be restored for anonymous, user-allocated
+     memory regions (from mmap, mach_vm_allocate, etc.).
+
+     region->file_backed == 0 --> anonymous
+     region->user_tag == VM_MEMORY_DEFAULT --> user allocation
+     (region->prot & VM_PROT_WRITE) != 0 --> writable */
+  if (region->file_backed == 0 && region->user_tag == 0
+      && (region->prot & VM_PROT_WRITE) != 0)
+    return true;
+
+  return false;
+}
+
+/* Returns true if the region is zero-filled, including guard regions. */
+static inline bool
+zerofill_region_p (struct xnd_vm_region *region)
+{
+  /* Any region with no data in memory, no data swapped out, and no
+     data on-disk from a backing file can only be zerofill. */
+  return region->file_backed == 0 && region->pages_resident == 0
+    && region->pages_swapped_out == 0;
+}
 
 /* Exported symbol specifying the architecture-specific page size
    for the current process. */
@@ -119,20 +163,23 @@ extern vm_size_t vm_page_size;
 /* Fill in struct xnd_vm_region with Mach's vm_region_submap_info_64
    (current and maximum protection, inheritance, behavior flags,
    share mode, user tag, count of dirty and swapped pages)*/
-#define vm_region_from_submap_info(info, region)              \
-  ((void)                                                     \
-   ({                                                         \
-     struct vm_region_submap_info_64 *__info = (info);        \
-     struct xnd_vm_region *__region = (region);               \
-     __region->prot = __info->protection;                     \
-     __region->max_prot = __info->max_protection;             \
-     __region->inherit = __info->inheritance;                 \
-     __region->behavior = __info->behavior;                   \
-     __region->share_mode = __info->share_mode;               \
-     __region->user_tag = __info->user_tag;                   \
-     __region->pages_dirtied = __info->pages_dirtied;         \
-     __region->pages_swapped_out = __info->pages_swapped_out; \
-   }))
+static inline void
+vm_region_from_submap_info (const struct vm_region_submap_info_64 *info,
+                            struct xnd_vm_region *region)
+{
+  region->prot = info->protection;
+  region->max_prot = info->max_protection;
+  region->inherit = info->inheritance;
+  region->behavior = info->behavior;
+  region->share_mode = info->share_mode;
+  region->user_tag = info->user_tag;
+
+  region->pages_resident = info->pages_resident;
+  region->pages_dirtied = info->pages_dirtied;
+  region->pages_swapped_out = info->pages_swapped_out;
+
+  region->file_backed = info->external_pager != 0;
+}
 
 #define VM_PROT_STRING    vm_prot_string
 #define VM_INHERIT_STRING vm_inherit_string

@@ -54,23 +54,27 @@ xnd_vm_mark_restart_regions (void)
   return ret;
 }
 
+/* For memory protection, inheritance, and behavior attributes,
+   explicitly set each attribute if the restored page originally
+   had attributes other than the defaults. */
 static inline int
 xnd_vm_refresh_page (struct xnd_vm_region *region,
                      struct xnd_vm_page *page)
 {
-  /* Set page protection if not VM_PROT_DEFAULT. */
   if (region->prot != VM_PROT_DEFAULT)
     if (xnd_vm_page_protect (page, false, region->prot) != 0)
       return -1;
 
-  /* Set page max protection if not VM_PROT_ALL. */
   if (region->max_prot != VM_PROT_ALL)
     if (xnd_vm_page_protect (page, true, region->max_prot) != 0)
       return -1;
 
-  /* Set page inheritance if not VM_INHERIT_DEFAULT. */
   if (region->inherit != VM_INHERIT_DEFAULT)
     if (xnd_vm_page_inherit (page, region->inherit) != 0)
+      return -1;
+
+  if (region->behavior != VM_BEHAVIOR_DEFAULT)
+    if (xnd_vm_page_behavior_set (page, region->behavior) != 0)
       return -1;
 
   return 0;
@@ -254,6 +258,10 @@ xnd_vm_refresh_region (struct xnd_vm_region *region)
     if (xnd_vm_region_inherit (region, region->inherit) != 0)
       return -1;
 
+  if (region->behavior != VM_BEHAVIOR_DEFAULT)
+    if (xnd_vm_region_behavior_set (region, region->behavior) != 0)
+      return -1;
+
   return 0;
 }
 
@@ -263,13 +271,18 @@ xnd_vm_restore_region (int fd, struct xnd_vm_region *region)
   ssize_t bytes;
   uintptr_t region_end = region->addr + region->size;
 
-  /* DIRTY_PAGE_ONLY_P is a constant predicate indicating that it is safe
-     to only save/restore dirty pages from the given region. However,
-     region->dirty_only can be set to false to override this decision if
-     only saving dirty pages is not beneficial (does not decrease
-     checkpoint file size). Only restore by individual pages if both
-     are true. */
-  if (DIRTY_PAGE_ONLY_P (region) && region->dirty_only)
+  if (region->zero_filled)
+    {
+      /* For zero-filled regions, it suffices to allocate the region and
+         setup its attributes; It is not necessary to restore any data. */
+      if (xnd_vm_map_region (region) != 0
+          || xnd_vm_refresh_region (region) != 0)
+        return -1;
+      return 0;
+    }
+
+  if (region->dirty_only)
+    /* Restore this region from the dirty pages that were serialized. */
     return xnd_vm_restore_region_pages (fd, region);
 
   if (xnd_vm_map_region (region) != 0)

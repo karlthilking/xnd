@@ -314,7 +314,9 @@ read_vm_region (int fd, struct xnd_vm_region *region)
   int ret;
   off_t off;
 
-  if (DIRTY_PAGE_ONLY_P (region) && region->dirty_only)
+  if (region->zero_filled)
+    off = 0;
+  else if (region->dirty_only)
     off = (sizeof (struct xnd_vm_page) + VM_PAGE_SIZE)
       * (region->pages_dirtied + region->pages_swapped_out);
   else
@@ -484,11 +486,14 @@ print_vm_regions (struct xnd_vm_region *regions, uint32_t nregions)
   for (it = regions; it != end; it++, bytes += size)
     {
       size = sizeof (struct xnd_vm_region);
-      if (DIRTY_PAGE_ONLY_P (it) && it->dirty_only)
-        /* Memory used per checkpointed page multiplied by the
-           number of pages saved for the current region. */
-        size += ((sizeof (struct xnd_vm_page) + VM_PAGE_SIZE)
-                 * (it->pages_dirtied + it->pages_swapped_out));
+      if (it->zero_filled)
+        /* No data was saved. */
+        continue;
+      if (it->dirty_only)
+        /* A struct xnd_vm_page + VM_PAGE_SIZE bytes of memory were saved
+           for every dirty or swapped out page in the region. */
+        size += (sizeof (struct xnd_vm_page) + VM_PAGE_SIZE)
+          * (it->pages_dirtied + it->pages_swapped_out);
       else
         size += it->size;
     }
@@ -503,11 +508,14 @@ print_vm_regions (struct xnd_vm_region *regions, uint32_t nregions)
         continue;
 
       size = sizeof (struct xnd_vm_region);
-      if (DIRTY_PAGE_ONLY_P (it) && it->dirty_only)
-        size += ((sizeof (struct xnd_vm_page) + VM_PAGE_SIZE)
-                 * (it->pages_dirtied + it->pages_swapped_out));
-      else
-        size += it->size;
+      if (it->zero_filled == 0)
+        {
+          if (it->dirty_only)
+            size += ((sizeof (struct xnd_vm_page) + VM_PAGE_SIZE)
+                     * (it->pages_dirtied + it->pages_swapped_out));
+          else
+            size += it->size;
+        }
 
       printf ("\tMemory region #%u\n", (u32) (it - regions));
       printf ("\t         start=%p\n"

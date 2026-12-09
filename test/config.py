@@ -27,7 +27,8 @@ TESTS = (
     "workq-kevent-qos",
     "workq-kevent64",
     "sigsuspend",
-    "cpp-async"
+    "cpp-async",
+    "haskell-collatz"
 )
 
 XND_EXECUTABLES = ("xnd_launch", "xnd_restart", "xnd_command")
@@ -137,6 +138,12 @@ CONFIG = {
       "path" : str (BIN / "11-cpp-async"),
       "input" : None,
       "args" : ["-i", "100"],
+    },
+    "haskell-collatz" : {
+      "name" : "Haskell Collatz",
+      "path" : str (BIN / "12-haskell-collatz"),
+      "input" : None,
+      "args" : [],
     },
 }
 
