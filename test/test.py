@@ -97,19 +97,18 @@ def await_checkpoint(
         do_checkpoint(xnd)
     return parse_checkpoint(fd)
 
-def kill_computation(pgid: int):
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except:
-        pass
-
-    ret = subprocess.run(['pgrep', 'xnd'], capture_output=True, text=True)
-    pidlist = [int(p) for p in ret.stdout.split('\n') if len(p) != 0]
-    for pid in pidlist:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except:
-            pass
+def kill_computation (xnd : Dict[str, str], pid : int):
+  # Coordinator sends SIGKILL to all clients before exiting
+  subprocess.run (
+    [xnd["xnd_command"], "--kill"], timeout=5,
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+  )
+  # In case the process exited/aborted before connecting to or creating
+  # the coordinator process, manually kill the process group.
+  try:
+    os.killpg (pid, signal.SIGKILL)
+  except:
+    pass
 
 def verify(
     test_id: str,
@@ -119,61 +118,66 @@ def verify(
 ) -> bool:
     global CKPT_ENABLED
     name = config.CONFIG[test_id]["name"]
-    config.prepare_test(test_id)
-    argv = config.get_test_argv(test_id)
 
+    if not config.prepare_test (test_id):
+      return False
+
+    argv = config.get_test_argv(test_id)
     print(f"Launching {name} (checkpoint interval: {ckpt_interval}s)")
 
-    master_fd, slave_fd = pty.openpty()
-    proc = subprocess.Popen(
-        [xnd["xnd_launch"], "--interval", str(ckpt_interval)] + argv,
-        stdout=slave_fd, stderr=slave_fd,
+    popen_restart = lambda ckpt_dir, slave_fd : (
+      subprocess.Popen (
+        [xnd["xnd_restart"], ckpt_dir],
+        stdin=subprocess.DEVNULL, stdout=slave_fd, stderr=slave_fd,
         start_new_session=True, text=True, close_fds=True
+      )
     )
-    CKPT_ENABLED = True
-    os.close(slave_fd)
 
-    ckpt_dir = await_checkpoint(xnd, master_fd, ckpt_interval)
+    master_fd, slave_fd = pty.openpty ()
+    proc = subprocess.Popen (
+      [xnd["xnd_launch"], "--interval", str (ckpt_interval)] + argv,
+      stdin=subprocess.DEVNULL, stdout=slave_fd, stderr=slave_fd,
+      start_new_session=True, text=True, close_fds=True
+    )
+
+    CKPT_ENABLED = True
+    os.close (slave_fd)
+
+    ckpt_dir = await_checkpoint (xnd, master_fd, ckpt_interval)
     if ckpt_dir is None:
-        print(f"[{name}] Exit before first checkpoint\n")
-        code = proc.wait()
-        return print_exit_status(name, code)
+      print (f"[{name}] Exited before first checkpoint\n")
+      code = proc.wait ()
+      return print_exit_status (name, code)
 
     top_level_dir = None
     if ckpt_dir.rfind('/') != -1:
         top_level_dir = ckpt_dir[:ckpt_dir.rfind('/')]
 
-    kill_computation(proc.pid)
-    proc.wait()
+    kill_computation (xnd, proc.pid)
+    proc.wait ()
 
-    for cycle in range(iterations):
+    for cycle in range (iterations):
         last = (cycle == iterations - 1)
         if last:
             ret = False
-            proc = subprocess.Popen(
-                [xnd["xnd_restart"], ckpt_dir],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True, close_fds=True
-            )
-            disable_checkpoint(xnd, timeout=5)
+            master_fd, slave_fd = pty.openpty ()
+            proc = popen_restart (ckpt_dir, slave_fd)
+            os.close (slave_fd)
 
+            disable_checkpoint(xnd, timeout=5)
             print(f"[{name}] restart {cycle + 1}/{iterations} "
                   f"(pid: {proc.pid})")
 
-            code = proc.wait()
-            kill_computation(proc.pid)
+            code = proc.wait ()
+            kill_computation (xnd, proc.pid)
 
-            ret = print_exit_status(name, code)
+            ret = print_exit_status (name, code)
             if top_level_dir is not None:
                 os.system(f"rm -rf {top_level_dir}")
             return ret
 
-        master_fd, slave_fd = pty.openpty()
-        proc = subprocess.Popen(
-            [xnd["xnd_restart"], ckpt_dir],
-            stdout=slave_fd, stderr=slave_fd,
-            start_new_session=True, text=True, close_fds=True
-        )
+        master_fd, slave_fd = pty.openpty ()
+        proc = popen_restart (ckpt_dir, slave_fd)
         os.close(slave_fd)
 
         print(f"[{name}] restart {cycle + 1}/{iterations} "
@@ -187,8 +191,8 @@ def verify(
                 os.system(f"rm -rf {top_level_dir}")
             return ret
 
-        kill_computation(proc.pid)
-        proc.wait()
+        kill_computation (xnd, proc.pid)
+        proc.wait ()
         ckpt_dir = next_ckpt_dir
 
     if top_level_dir is not None:
@@ -251,10 +255,16 @@ if __name__ == "__main__":
     print("\nSummary:")
     failed = 0
     for test_id in test_ids:
-        passed = results[test_id]
-        failed += not passed
-        print(f"  [{'PASS' if passed else 'FAIL'}] "
-              f"{config.CONFIG[test_id]['name']} ({test_id})")
-        config.cleanup_test(test_id)
+      passed = results[test_id]
+      name = config.CONFIG[test_id]['name']
+      if not passed:
+        failed = failed + 1
+        print (f"[{'FAIL'}] {name} ({test_id})")
+      else:
+        print (f"[{'PASS'}] {name} ({test_id})")
+      config.cleanup_test (test_id)
 
-    sys.exit(1 if failed else 0)
+    if failed != 0:
+      sys.exit (1)
+
+    sys.exit(0)

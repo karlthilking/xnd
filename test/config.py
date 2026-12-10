@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 import os
+import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 CWD = Path(__file__).resolve().parent
 BIN = CWD / "bin"
-
 INPUTS = CWD / "inputs"
-OPENSSL_INPUT = INPUTS / "openssl_enc.in"
-OPENSSL_INPUT_GB = 5
-OPENSSL_INPUT_MB = OPENSSL_INPUT_GB << 10
 
 TESTS = (
     "conjugate_gradient",
@@ -28,91 +25,110 @@ TESTS = (
     "workq-kevent64",
     "sigsuspend",
     "cpp-async",
-    "haskell-collatz"
+    "haskell-collatz",
+    "gzip-random",
 )
 
 XND_EXECUTABLES = ("xnd_launch", "xnd_restart", "xnd_command")
 
 CONFIG = {
     "conjugate_gradient": {
-        "name": "Conjugate Gradient",
-        "path": str(BIN / "01_conjugate_gradient"),
-        "input": None,
-        "args": ["-e", "15"],
+        "name" : "Conjugate Gradient",
+        "path" : str(BIN / "01-conjugate-gradient"),
+        "prepare" : None,
+        "cleanup" : None,
+        "args" : ["-e", "15"],
     },
     "heat_diffusion": {
-        "name": "Heat Diffusion (OpenMP)",
-        "path": str(BIN / "02_heat_diffusion"),
-        "input": None,
-        "args": ["-g", "1024,1024", "-t", "8"],
+        "name" : "Heat Diffusion (OpenMP)",
+        "path" : str(BIN / "02-heat-diffusion"),
+        "prepare" : None,
+        "cleanup" : None,
+        "args" : ["-g", "1024,1024", "-t", "8"],
     },
     "nbody": {
-        "name": "N-Body",
-        "path": str(BIN / "03_nbody"),
-        "input": None,
-        "args": ["-s", "25000", "-n", "2048"],
+        "name" : "N-Body",
+        "path" : str(BIN / "03-nbody"),
+        "prepare" : None,
+        "cleanup" : None,
+        "args" : ["-s", "25000", "-n", "2048"],
     },
     "jacobi": {
-        "name": "Jacobi",
-        "path": str(BIN / "04_jacobi"),
-        "input": None,
+        "name" : "Jacobi",
+        "path" : str (BIN / "04-jacobi"),
+        "prepare" : None,
+        "cleanup" : None,
         "args" : ["-i", "20000"],
     },
     "spectral_pde": {
-        "name": "Spectral PDE",
-        "path": "/opt/homebrew/bin/python3",
-        "input": None,
-        "args": [str(CWD / "05_spectral_pde.py")],
+        "name" : "Spectral PDE",
+        "path" : "/opt/homebrew/bin/python3",
+        "prepare" : None,
+        "cleanup" : None,
+        "args" : [str (CWD / "05-spectral-pde.py")],
     },
-    "nas_lu_c": {
-        "name": "NAS LU Class C",
-        "path": str(BIN / "lu.C.x"),
-        "input": None,
-        "args": [],
+    "nas_lu_c" : {
+        "name" : "NAS LU Class C",
+        "path" : str (BIN / "lu.C.x"),
+        "prepare" : None,
+        "cleanup" : None,
+        "args" : [],
     },
-    "nas_bt_c": {
-        "name": "NAS BT Class C",
-        "path": str(BIN / "bt.C.x"),
-        "input": None,
-        "args": [],
+    "nas_bt_c" : {
+        "name" : "NAS BT Class C",
+        "path" : str (BIN / "bt.C.x"),
+        "prepare" : None,
+        "cleanup" : None,
+        "args" : [],
     },
     "nas_cg_c": {
-        "name": "NAS CG Class C",
-        "path": str(BIN / "cg.C.x"),
-        "input": None,
-        "args": [],
+        "name" : "NAS CG Class C",
+        "path" : str (BIN / "cg.C.x"),
+        "prepare" : None,
+        "cleanup" : None,
+        "args" : [],
     },
     "openssl_enc": {
-        "name": "OpenSSL AES-256-CBC enc",
-        "path": "/usr/bin/openssl",
-        "input": str(OPENSSL_INPUT),
+        "name" : "OpenSSL AES-256-CBC enc",
+        "path" : "/usr/bin/openssl",
+        "prepare" : [
+          "dd", "if=/dev/urandom", "of=" + str (INPUTS / "openssl_enc.in"),
+          "bs=1g", "count=5",
+        ],
+        "cleanup" : [
+          "rm", "-f", str (INPUTS / "openssl_enc.in"),
+        ],
         "args": [
             "enc", "-aes-256-cbc", "-pbkdf2", "-k", "testpassword123",
-            "-in", str(OPENSSL_INPUT), "-out", "/dev/null",
+            "-in", str (INPUTS / "openssl_enc.in"), "-out", "/dev/null",
         ],
     },
     "swift-await": {
-        "name": "Swift Await",
-        "path": str(BIN / "06-swift-await"),
-        "input": None,
-        "args": [],
+        "name" : "Swift Await",
+        "path" : str(BIN / "06-swift-await"),
+        "prepare" : None,
+        "cleanup" : None,
+        "args" : [],
     },
     "swift-task-sleep" : {
       "name" : "Swift Task.sleep",
       "path" : str (BIN / "07-swift-task-sleep"),
-      "input" : None,
+      "prepare" : None,
+      "cleanup" : None,
       "args" : [],
     },
     "dispatch-apply" : {
       "name" : "dispatch-apply",
       "path" : str (BIN / "08-dispatch-apply"),
-      "input" : None,
+      "prepare" : None,
+      "cleanup" : None,
       "args" : [],
     },
     "workq-kevent-qos" : {
       "name" : "workq-kevent-qos",
       "path" : str (BIN / "09-workq-kevent"),
-      "input" : None,
+      "prepare" : None,
+      "cleanup" : None,
       "args" : [
         "--kevent-function", "kevent_qos",
         "--iterations", "5000",
@@ -121,7 +137,8 @@ CONFIG = {
     "workq-kevent64" : {
       "name" : "workq-kevent64",
       "path" : str (BIN / "09-workq-kevent"),
-      "input" : None,
+      "prepare" : None,
+      "cleanup" : None,
       "args" : [
         "--kevent-function", "kevent64",
         "--iterations", "5000",
@@ -130,20 +147,38 @@ CONFIG = {
     "sigsuspend" : {
       "name" : "sigsuspend",
       "path" : str (BIN / "10-sigsuspend"),
-      "input" : None,
+      "prepare" : None,
+      "cleanup" : None,
       "args" : ["7500000"],
     },
     "cpp-async" : {
       "name" : "C++ std::async",
       "path" : str (BIN / "11-cpp-async"),
-      "input" : None,
+      "prepare" : None,
+      "cleanup" : None,
       "args" : ["-i", "100"],
     },
     "haskell-collatz" : {
       "name" : "Haskell Collatz",
       "path" : str (BIN / "12-haskell-collatz"),
-      "input" : None,
+      "prepare" : None,
+      "cleanup" : None,
       "args" : [],
+    },
+    "gzip-random" : {
+      "name" : "gzip 5gb random",
+      "path" : "gzip",
+      "prepare" : [
+        "dd", "if=/dev/urandom", "of=" + str (INPUTS / "gzip-random.in"),
+        "bs=1g", "count=2",
+      ],
+      "cleanup" : [
+        "rm", "-f", str (INPUTS / "gzip-random.in"),
+        str (INPUTS / "gzip-random.in.gz"),
+      ],
+      "args" : [
+        "--best", str (INPUTS / "gzip-random.in"),
+      ]
     },
 }
 
@@ -160,17 +195,29 @@ def display():
       print (f" input: {cfg['input']}")
     print ("\n", end='')
 
-def prepare_test(test_id: str):
-    if not os.path.exists(CONFIG[test_id]["path"]):
-        os.system(f"cd {CWD} && make --quiet -j8")
-    if test_id == "openssl_enc" and not OPENSSL_INPUT.exists():
-        INPUTS.mkdir(parents=True, exist_ok=True)
-        os.system(f"dd if=/dev/urandom of={OPENSSL_INPUT} "
-                  f"bs=1m count={OPENSSL_INPUT_MB} 2>/dev/null")
+def prepare_test (test_id : str) -> bool:
+  test = CONFIG[test_id]
+  argv = test["prepare"]
+  if argv is not None:
+    proc = subprocess.run (
+      argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    if proc.returncode != 0:
+      print (f"[{test_id}] Test prepared failed: {' '.join (argv)}")
+      return False
+  return True
 
-def cleanup_test(test_id: str):
-    if test_id == "openssl_enc" and OPENSSL_INPUT.exists():
-        os.system(f"rm -f {OPENSSL_INPUT}")
+def cleanup_test (test_id : str) -> bool:
+  test = CONFIG[test_id]
+  argv = test["cleanup"]
+  if argv is not None:
+    proc = subprocess.run (
+      argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    if proc.returncode != 0:
+      print (f"[{test_id}] Test cleanup failed: {' '.join (argv)}")
+      return False
+  return True
 
 def get_test_argv(test_id: str) -> List[str]:
     cfg = CONFIG[test_id]
