@@ -61,9 +61,6 @@ set_xnd_state (enum xnd_state state)
 void
 xnd_precheckpoint (void)
 {
-  /* Wait for the workqueue to reach a quiescent point. */
-  workq_preckpt ();
-
   sig_state_save ();
   fd_table_save ();
   pthread_ptr_munge_save ();
