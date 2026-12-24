@@ -28,6 +28,9 @@
 #include "wrappers/pthread_wrappers.h"
 #include "platform/ucontext/ucontext.h"
 
+/* Timeout for wait_for_exiting_threads: 2.5s */
+#define WAIT_FOR_EXITING_TIMEOUT (2500 * NSEC_PER_MSEC)
+
 static inline void thread_list_add_unlocked (void);
 static void thread_list_add (void);
 static void thread_list_remove (struct thread_info *);
@@ -46,6 +49,7 @@ static void ckpt_thread_init (void);
 static void ckpt_thread_exit (void) __noreturn;
 static void ckpt_thread_wait (void);
 static void ckpt_thread_reap (void);
+static void ckpt_thread_abortckpt (void) __noreturn;
 static void *ckpt_thread_work (void *);
 
 static void zombie_list_init (void);
@@ -65,7 +69,7 @@ static void restore_threads (void);
 static void thread_ports_restore (void);
 static void thread_port_reserve (struct thread_info *);
 static void thread_port_insert (struct thread_info *);
-static void wait_for_exiting_threads (void);
+static bool wait_for_exiting_threads (void);
 static void prewake_joiner_threads (void);
 
 static _Thread_local struct thread_info *myself = NULL;
@@ -172,7 +176,7 @@ static inline void
 thread_list_add_unlocked (void)
 {
   xnd_assert (myself != NULL);
-  TAILQ_INSERT_HEAD (&thread_list, myself, ti_entry);
+  TAILQ_INSERT_TAIL (&thread_list, myself, ti_entry);
 }
 
 static void
@@ -709,6 +713,15 @@ ckpt_thread_wait (void)
   xpthread_sigmask (SIG_SETMASK, &set, NULL);
 }
 
+static void
+ckpt_thread_abortckpt (void)
+{
+  /* TODO: Try to recover from a checkpoint failure sending the
+     coordinator an error message and resuming the process. */
+  xnd_warn ("Aborting due to failed checkpoint\n");
+  xnd_abort ();
+}
+
 static void *
 ckpt_thread_work (void *arg)
 {
@@ -790,14 +803,10 @@ ckpt_thread_work (void *arg)
   restart = true;
   for (;;)
     {
-      /*
-     * Wait until coordinator sends XND_CKPT_REQUEST, and
-     * transition from XND_RUNNING to XND_CKPT_PENDING.
-     *
-     * Now that a checkpoint is pending, enter a global
-     * coordinator barrier until the coordinator
-     * responds with XND_CKPT_START.
-     */
+      /* Wait until coordinator sends XND_CKPT_REQUEST, and transition
+         from XND_RUNNING to XND_CKPT_PENDING. Now that a checkpoint is
+         pending, enter a global coordinator barrier until the coordinator
+         responds with XND_CKPT_START. */
       ckpt_thread_wait ();
       set_xnd_state (XND_CKPT_PENDING);
       enter_coord_barrier (COORD_BARRIER_PRECKPT);
@@ -810,24 +819,32 @@ ckpt_thread_work (void *arg)
       set_xnd_state (XND_SUSPINPROG);
       workq_suspend ();
       suspend_threads ();
-      wait_for_exiting_threads ();
+
+      if (! wait_for_exiting_threads ())
+        ckpt_thread_abortckpt ();
+
       zombie_list_filter ();
 
       /* Wait for all threads to arrive at the barrier and transition
          from XND_SUSPENDING -> XND_CKPTINPROG. */
       barrier_arrival_wait ();
       set_xnd_state (XND_CKPTINPROG);
+
+      if (! workq_preckpt ())
+        ckpt_thread_abortckpt ();
+
       xnd_precheckpoint ();
 
       xnd_tlv_fini ();
       xnd_checkpoint (&myself->ti_uctx);
       xnd_tlv_init ();
 
-      /*
-     * Checkpoint is complete, now wait in another coordinator
-     * barrier while the coordinator writes the checkpoint
-     * manifest.
-     */
+      /* The checkpoint is complete, now wait in another coordinator
+         barrier while the coordinator writes the checkpoint manifest.
+
+         TODO: The coordinator should indicate if other processes failed
+         their local checkpoints, in which case xnd_postcheckpoint should
+         behave knowing that its checkpoint will be discarded. */
       enter_coord_barrier (COORD_BARRIER_POSTCKPT);
       xnd_postcheckpoint ();
 
@@ -950,11 +967,19 @@ try_suspend_threads (int ckptsig, int *count)
             retry = true;
           else if (errno == ESRCH)
             {
-              /* Undo TS_SIGNALED from cmpxchg and remove from the
-                 thread list. */
-              xnd_atomic_cmpxchg_relaxed (&t->ti_state, TS_SIGNALED,
-                                          TS_RUNNING);
+              /* Undo TS_SIGNALED from earlier cmpxchg and remove
+                 the thread from the thread list. The cmpxchg here
+                 can fail if a thread runs thread_fini and sets
+                 ti_state = TS_ZOMBIE, which is harmless. */
+              xnd_atomic_cmpxchg_relaxed
+                (&t->ti_state, TS_SIGNALED, TS_RUNNING);
               thread_list_remove (t);
+            }
+          else
+            {
+              /* Abort if ret != 0 && errno != ESRCH. */
+              xnd_perror ("__pthread_kill");
+              xnd_abort ();
             }
           break;
         case TS_SIGNALED:
@@ -965,9 +990,14 @@ try_suspend_threads (int ckptsig, int *count)
           else if (errno == ESRCH)
             {
               /* Undo TS_SIGNALED and remove from the thread list. */
-              xnd_atomic_cmpxchg_relaxed (&t->ti_state, TS_SIGNALED,
-                                          TS_RUNNING);
+              xnd_atomic_cmpxchg_relaxed
+                (&t->ti_state, TS_SIGNALED, TS_RUNNING);
               thread_list_remove (t);
+            }
+          else
+            {
+              xnd_perror ("__pthread_kill");
+              xnd_abort ();
             }
           break;
         case TS_UNSAFE:
@@ -1074,7 +1104,7 @@ restore_threads (void)
      i.e. the set of pending signals that were process-directed rather
      than thread-directed */
   p_siglist = list;
-  
+
   thread_list_release ();
   xpthread_mutex_unlock (&ckpt_mtx);
   xpthread_attr_destroy (&attr);
@@ -1141,15 +1171,9 @@ thread_port_reserve (struct thread_info *t)
 static void
 thread_port_insert (struct thread_info *t)
 {
-  int ret;
-  
   if (t->ti_uport != t->ti_kport)
-    {
-      ret = tport_tbl_insert (t->ti_uport, t->ti_kport);
-      if (ret != 0)
-        xnd_panic ("tport_tbl_insert (0x%x -> 0x%x) failed\n",
-                   t->ti_uport, t->ti_kport);
-    }
+    if (tport_tbl_insert (t->ti_uport, t->ti_kport) != 0)
+      xnd_panic ("tport_tbl_insert failed\n");
 }
 
 /* Translate userspace thread port to kernel thread port. MACH_PORT_NULL
@@ -1162,11 +1186,15 @@ thread_user_to_kern (mach_port_t uport)
   return kport == MACH_PORT_NULL ? uport : kport;
 }
 
-static void
+static bool
 wait_for_exiting_threads (void)
 {
   uint16_t exiting;
   struct thread_info *t;
+  uint64_t now, deadline;
+
+  now = clock_gettime_nsec_np (CLOCK_UPTIME_RAW);
+  deadline = now + WAIT_FOR_EXITING_TIMEOUT;
 
   /* Poll the zombie list until all zombie threads have exited. */
   do
@@ -1180,9 +1208,22 @@ wait_for_exiting_threads (void)
 
       zombie_list_release ();
       if (exiting != 0)
-        usleep (50);
+        {
+          /* Check deadline in case liveness of exiting threads is
+             prevented by other user threads being suspended. */
+          now = clock_gettime_nsec_np (CLOCK_UPTIME_RAW);
+          if (now >= deadline)
+            {
+              /* wait_for_exiting_threads exceeded timeout. */
+              xnd_warn ("%s timeout exceeded\n", __func__);
+              return false;
+            }
+          usleep (50);
+        }
     }
   while (exiting != 0);
+
+  return true;
 }
 
 static void
@@ -1225,7 +1266,6 @@ thread_barrier (void)
 void
 thread_sighandler (int sig, siginfo_t *info, void *uctx)
 {
-  bool ok;
   static _Thread_local int cancelstate;
   static _Thread_local bool is_restart;
 
@@ -1236,10 +1276,9 @@ thread_sighandler (int sig, siginfo_t *info, void *uctx)
       return;
     }
 
-  ok = xnd_atomic_cmpxchg_acq_rel (&myself->ti_state, TS_SIGNALED,
-                                   TS_SUSPENDING);
-  if (__xnd_unlikely (!ok))
-    xnd_panic ("unexpected thread state: %s\n",
+  if (! xnd_atomic_cmpxchg_seq_cst (&myself->ti_state, TS_SIGNALED,
+                                    TS_SUSPENDING))
+    xnd_panic ("Unexpected thread state: %s\n",
                thread_state_string (myself->ti_state));
 
   pthread_setcancelstate (PTHREAD_CANCEL_DISABLE, &cancelstate);
@@ -1450,9 +1489,7 @@ thread_save_sig_state (ucontext_t *ucp)
       myself->ti_sigmask = fullmask;
     }
   else
-    {
-      myself->ti_sigmask = ucp->uc_sigmask;
-    }
+    myself->ti_sigmask = ucp->uc_sigmask;
 
   ret = sigaltstack (NULL, &myself->ti_sigstk);
   if (ret != 0)
