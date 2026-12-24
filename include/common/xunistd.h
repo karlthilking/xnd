@@ -30,6 +30,10 @@
   __xop (openat, -1, fd, path, oflag, ##__VA_ARGS__)
 #define xcreat(path, mode) \
   __xop (creat, -1, path, mode)
+#define xpipe(fildes) \
+  __xop (pipe, -1, fildes)
+#define xsocketpair(domain, type, protocol, sv) \
+  __xop (socketpair, -1, domain, type, protocol, sv)
 #define xfcntl(fd, cmd, ...) \
   __xop (fcntl, -1, fd, cmd, ##__VA_ARGS__)
 #define xclose(fd) \
@@ -70,8 +74,13 @@
   __xop (execvp, -1, file, argv)
 
 #define xwait(status) \
-  __xop (wait, status)
+  __xop (wait, -1, status)
 #define xwaitpid(pid, status, options) \
-  __xop (waitpid, pid, status, options)
+  __xop (waitpid, -1, pid, status, options)
+
+#define xkill(pid, sig) \
+  __xop (kill, -1, pid, sig)
+#define xkillpg(pgrp, sig) \
+  __xop (killpg, -1, pgrp, sig)
 
 #endif /* XND_UNISTD_H */
