@@ -354,30 +354,6 @@ fail:
   return -1;
 }
 
-bool
-xnd_ckptfile_valid (const struct xnd_ckpt_header *header)
-{
-  if (strcmp (header->magic, XND_HEADER_MAGIC))
-    {
-      xnd_error ("Checkpoint header is invalid!\n"
-                 "magic: %s, expected: %s\n",
-                 header->magic, XND_HEADER_MAGIC);
-      return false;
-    }
-
-  if (shared_cache_check (&header->shared_cache_info) < 0)
-    return false;
-
-  if (header->entry_count > XND_CKPT_ENTRY_MAX
-      || header->region_count > XND_CKPT_VM_REGION_MAX)
-    {
-      xnd_error ("Checkpoint header is corrupted!\n");
-      return false;
-    }
-
-  return true;
-}
-
 /**
  * Path is of the form:
  *  <uuid>-checkpoints/epoch-<epoch>/ckpt-<xnd_pid>.pid

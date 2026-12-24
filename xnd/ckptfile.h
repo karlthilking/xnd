@@ -31,9 +31,6 @@
 #define XND_MANIFEST_NAME      "ckpt-manifest.xnd"
 #define XND_MANIFEST_ENTRY_MAX 256
 
-#define XND_CKPT_ENTRY_MAX     1024
-#define XND_CKPT_VM_REGION_MAX 1023
-
 struct xnd_ckpt_header
 {
   char magic[16];
@@ -98,7 +95,6 @@ extern "C"
   int xnd_ckptfile_write_manifest (u32, u32, u32, const uuid_t, u64);
   int xnd_ckptfile_extract_manifest (const char *, struct xnd_manifest *);
 
-  bool xnd_ckptfile_valid (const struct xnd_ckpt_header *);
   int xnd_ckptfile_parse (const char *, uuid_t, u64 *, u32 *);
   int xnd_ckptfile_name (char *, size_t, u32);
   int xnd_ckptfile_extract_header (char *, struct xnd_ckpt_header *);
