@@ -182,18 +182,32 @@ CONFIG = {
     },
 }
 
-def display():
+def format_args (args : list[str]) -> str:
+  for i, arg in enumerate (args):
+    if str (BIN) in arg or str (CWD) in arg or str (INPUTS) in arg:
+      args[i] = os.path.basename (arg)
+  return ' '.join (args)
+
+def display_test (test_id : str):
+  '''
+  Display test configuration (name, path, prepare, cleanup, args)
+  '''
+  cfg = CONFIG[test_id]
+  if True:
+    print (f"[{test_id}]")
+    print (f"  name: {cfg['name']}")
+    print (f"  path: {os.path.basename (cfg['path'])}")
+  if cfg['prepare'] is not None:
+    print (f"  prepare: {format_args (cfg['prepare'])}")
+  if cfg['cleanup'] is not None:
+    print (f"  cleanup: {format_args (cfg['cleanup'])}")
+  if len (cfg['args']) != 0:
+    print (f"  args: {format_args (cfg['args'])}")
+  print ("\n", end='')
+
+def display ():
   for test_id in TESTS:
-    cfg = CONFIG[test_id]
-    if True:
-      print (f"[{test_id}]")
-      print (f"  name: {cfg['name']}")
-      print (f"  path: {cfg['path']}")
-    if len (cfg['args']) != 0:
-      print (f"  args: {' '.join(cfg['args'])}")
-    if cfg['input'] is not None:
-      print (f" input: {cfg['input']}")
-    print ("\n", end='')
+    display_test (test_id)
 
 def prepare_test (test_id : str) -> bool:
   test = CONFIG[test_id]
