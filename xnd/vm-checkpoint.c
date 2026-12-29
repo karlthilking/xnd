@@ -14,7 +14,7 @@
 #define CKPT_REGION_BUF_SIZE(n) \
   ((mach_vm_size_t) round_page ((n) * sizeof (struct xnd_vm_region)))
 
-static bool xnd_vm_region_is_ckpt_buf (struct xnd_vm_region *);
+static bool xnd_vm_region_xnd_private_p (struct xnd_vm_region *);
 static bool xnd_vm_region_from_restart (struct xnd_vm_region *);
 static bool xnd_vm_should_ckpt_region (struct xnd_vm_region *);
 
@@ -26,26 +26,12 @@ static int ckpt_buf_realloc (struct xnd_vm_range *, struct xnd_vm_range *)
 static struct xnd_vm_range ckpt_entry_buf;
 static struct xnd_vm_range ckpt_region_buf;
 
-/* Return true if the vm region is the allocation used for
-   ckpt_entry_buf or ckpt_region_buf. The checkpoint buffers are
-   allocated with user_tag = XND_VM_USER_TAG. */
+/* Returns true if the region was allocated by libxnd for C/R and
+   should not be checkpointed. */
 static bool
-xnd_vm_region_is_ckpt_buf (struct xnd_vm_region *region)
+xnd_vm_region_xnd_private_p (struct xnd_vm_region *region)
 {
-  if (region->user_tag == XND_VM_USER_TAG)
-    {
-      /* Return true if region is within the address range of
-         ckpt_entry_buf or ckpt_region_buf. */
-      mach_vm_address_t region_end = region->addr + region->size;
-      if (region->addr >= ckpt_entry_buf.addr
-          && region_end <= ckpt_entry_buf.addr + ckpt_entry_buf.size)
-        return true;
-      if (region->addr >= ckpt_region_buf.addr
-          && region_end <= ckpt_region_buf.addr + ckpt_region_buf.size)
-        return true;
-    }
-
-  return false;
+  return region->user_tag == XND_VM_USER_TAG;
 }
 
 /* Determine if a vm region belonged to xnd_restart_internal, and
@@ -110,9 +96,8 @@ xnd_vm_should_ckpt_region (struct xnd_vm_region *region)
   if (xnd_vm_region_from_restart (region))
     return false;
 
-  /* VM region was allocated by the checkpoint thread as a buffer
-     for checkpoint file contents; Should be skipped. */
-  if (xnd_vm_region_is_ckpt_buf (region))
+  /* Skip transient libxnd-private allocations. */
+  if (xnd_vm_region_xnd_private_p (region))
     return false;
 
   if (DYLD_SHARED_CACHE_REGION (region->addr, region->size))
