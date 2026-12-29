@@ -262,9 +262,9 @@ test:
 clean:
 	rm -rf *.dSYM *-checkpoints
 	rm -f $(ALL) *.dylib *.o *.ckpt *.dat *.xnd
-	rm -f xnd_coordinator_v0 /tmp/xnd/*.log
 	rm -f $(BUILD)/segpatch $(BUILD)/xrcc
 	rm -f $(BUILD)/xnd-restart.d
+	rm -f xnd_coordinator_v0 ~/.xnd/*.log
 
 .PHONY: all clean test
 .INTERMEDIATE: \

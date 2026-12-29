@@ -11,26 +11,23 @@
 #include "xnd/util/io.h"
 #include "xnd/util/log.h"
 
-#define LOG_DIR "/tmp/xnd"
-#define LOG_PATH_MAX (const_strlen (LOG_DIR "/") + 10 + sizeof (".log"))
-
 /* truncate an existing log file not modified in this many seconds */
 #define LOG_STALE_SECS (60 * 30)
 
-extern u32 xnd_pid;
+extern uint32_t xnd_pid;
 
 static int log_fd = -1;
-static char log_path[LOG_PATH_MAX];
+static char log_path[PATH_MAX];
 
 /* whether this process created the log file; children share the
    file after fork, but only its creator removes it (this survives
    checkpoint-restart, unlike the real pid) */
 static bool log_owner = false;
 
-static u32
+static uint32_t
 log_pid (void)
 {
-  return (xnd_pid != 0 ? xnd_pid : (u32) xnd_sys_getpid ());
+  return (xnd_pid != 0 ? xnd_pid : (uint32_t) xnd_sys_getpid ());
 }
 
 static bool
@@ -46,34 +43,41 @@ log_stale (const char *path)
   return ((now.tv_sec - st.st_mtime) >= LOG_STALE_SECS);
 }
 
+/* Setup log file for the current computation. If $HOME is in the environment,
+   create the log at $HOME/.xnd, otherwise the log is created in the current
+   directory. */
 void
 xnd_log_setup (void)
 {
-  int ret, oflag = O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC;
-  const mode_t mode = 0666;
+  int oflag;
+  const char *home;
+  char dir[PATH_MAX];
 
-  ret = xnd_snprintf (log_path, sizeof (log_path), LOG_DIR "/%d.log",
-                      xnd_sys_getpid ());
-  xnd_assert (ret < sizeof (log_path));
-
-  if (mkdir (LOG_DIR, 0777) != 0 && errno != EEXIST)
+  if ((home = getenv ("HOME")) != NULL)
     {
-      xnd_perror ("mkdir");
-      return;
+      snprintf (dir, sizeof dir, "%s/.xnd", home);
+      if (mkdir (dir, 0755) < 0 && errno != EEXIST)
+        {
+          xnd_perror ("mkdir ~/.xnd");
+          return;
+        }
+      snprintf (log_path, sizeof log_path, "%s/%u.log", dir, log_pid ());
     }
+  else
+    snprintf (log_path, sizeof log_path, "%u.log", log_pid ());
 
+  oflag = O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC;
   if (log_stale (log_path))
     oflag |= O_TRUNC;
 
-  log_fd = open (log_path, oflag, mode);
-  if (log_fd < 0)
+  if ((log_fd = open (log_path, oflag, 0644)) < 0)
     {
       xnd_perror ("open");
       return;
     }
 
-  /* track the log file so it is reopened on restart */
-  fd_table_open_priv (log_fd, log_path, oflag, mode);
+  /* Track the log in the fd table so it gets re-opened after restart. */
+  fd_table_open_priv (log_fd, log_path, oflag, 0644);
   log_owner = true;
 }
 
