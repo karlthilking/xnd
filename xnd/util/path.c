@@ -150,49 +150,30 @@ xnd_path_ext (char *out, size_t outlen, const char *path)
   return 0;
 }
 
-/*
- * xnd_path_join:
- *  Concatenate left hand side, l, with right hand side, r, and store
- *  path string in out.
- */
 int
-xnd_path_join (char *out, size_t outlen, const char *l, const char *r)
+xnd_path_join (char *dst, size_t dstsize, const char *l, const char *r)
 {
-  size_t len, llen, rlen;
+  size_t len;
+  const char *p;
 
-  if (l == NULL || r == NULL)
+  p = l + strlen (l) - 1;
+  while (*p == '/')
+    p--;
+
+  len = p - l + 1;
+  if (len >= dstsize)
     return -1;
 
-  llen = strlen (l);
-  rlen = strlen (r);
+  strncpy (dst, l, len);
+  dst[len] = '\x00';
 
-  if (l[llen - 1] == '/' && r[0] == '/')
-    {
-      /*
-		 * Truncate path delimiter from l when copying l to out,
-		 * then concatenate out with r.
-		 */
-      len = llen - sizeof ('/') + rlen + sizeof ('\0');
-      if (outlen < len)
-        return -1;
-      strlcpy (out, l, llen);
-    }
-  else if (l[llen - 1] == '/' || r[0] == '/')
-    {
-      len = llen + rlen + sizeof ('\0');
-      if (outlen < len)
-        return -1;
-      strlcpy (out, l, llen + 1);
-    }
-  else
-    {
-      len = llen + sizeof ('/') + rlen + sizeof ('\0');
-      if (outlen < len)
-        return -1;
-      strlcpy (out, l, llen + 1);
-      strlcat (out, "/", len);
-    }
+  p = r;
+  while (*p == '/')
+    p++;
 
-  strlcat (out, r, len);
+  if (strlcat (dst, "/", dstsize) >= dstsize
+      || strlcat (dst, p, dstsize) >= dstsize)
+    return -1;
+
   return 0;
 }
