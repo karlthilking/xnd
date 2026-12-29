@@ -51,6 +51,8 @@
   __xop (stat, -1, path, st)
 #define xfstat(fd, st) \
   __xop (fstat, -1, fd, st)
+#define xfstatat(fd, path, st, flags) \
+  __xop (fstatat, -1, fd, path, st, flags)
 
 #define xlseek(fd, offset, whence) \
   __xop (lseek, -1, fd, offset, whence)
@@ -78,9 +80,11 @@
 #define xwaitpid(pid, status, options) \
   __xop (waitpid, -1, pid, status, options)
 
-#define xkill(pid, sig) \
-  __xop (kill, -1, pid, sig)
-#define xkillpg(pgrp, sig) \
-  __xop (killpg, -1, pgrp, sig)
+#define xsetpgid(pid, pgid) \
+  __xop (setpgid, -1, pid, pgid)
+#define xsetpgrp() \
+  __xop (setpgrp, -1)
+#define xsetsid() \
+  __xop (setsid, -1)
 
 #endif /* XND_UNISTD_H */

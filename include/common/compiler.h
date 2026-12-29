@@ -241,4 +241,10 @@ xnd_warn_unused (const bool x)
 #define assert_struct_offset(type, field, offset) \
   static_assert (offsetof (type, field) == (offset))
 
+#ifdef __cplusplus
+# define __atleast(n)
+#else
+# define __atleast(n) static n
+#endif
+
 #endif /* XND_COMPILER_H */
