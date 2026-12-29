@@ -1006,7 +1006,7 @@ workq_preckpt_poll_once (struct workq_info *info)
 
    Wait until all scheduled threads are either suspended or waiting
    in workq_gate_enter. */
-void
+bool
 workq_preckpt (void)
 {
   bool retry;
@@ -1017,8 +1017,8 @@ workq_preckpt (void)
 
   wq_flags = xnd_atomic_load_relaxed (&workq.wq_flags);
   if ((wq_flags & WQ_SETUP) == 0)
-    /* No workqueue activity. */
-    return;
+    /* No workqueue activity (return true to indicate no error). */
+    return true;
 
   /* Count the number of threads suspended in thread_sighandler. */
   thread_list_acquire ();
@@ -1047,14 +1047,17 @@ workq_preckpt (void)
           now = clock_gettime_nsec_np (CLOCK_UPTIME_RAW);
           if (__xnd_unlikely (now >= timeout))
             {
-              xnd_warn ("Timeout expired: %llu ms\n", WQ_PRECKPT_TIMEOUT);
+              /* Return false to indicate workq_preckpt failed. */
+              xnd_warn ("%s timeout expired\n", __func__);
               workq_info_dump (&info);
-              break;
+              return false;
             }
           usleep (50);
         }
     }
   while (retry);
+
+  return true;
 }
 
 void

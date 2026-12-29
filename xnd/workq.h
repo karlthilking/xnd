@@ -203,7 +203,7 @@ int workq_kevent_unbind_hook (uintptr_t, uintptr_t, uintptr_t);
 
 void workq_suspend (void);
 void workq_resume_after_suspend (void);
-void workq_preckpt (void);
+bool workq_preckpt (void);
 
 void workq_restore (void);
 void workq_resume_after_restore (void);
