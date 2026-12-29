@@ -14,6 +14,9 @@
 #include <unistd.h>
 
 #include "common/time.h"
+#include "common/xunistd.h"
+#include "common/xsignal.h"
+
 #include "xnd/xnd.h"
 #include "xnd/xnd_lib.h"
 #include "xnd/pid/pid.h"
@@ -24,48 +27,111 @@
 #include "xnd_coord_api.h"
 #include "xnd_coord_common.h"
 
-pid_t
-launch_coordinator (bool restarting)
+static pid_t spawn_coordinator (bool);
+
+static pid_t
+spawn_coordinator (bool at_restart)
 {
-  char buf[PATH_MAX], exe[PATH_MAX];
-  pid_t coord_pid;
+  int status, sv[2];
+  ssize_t bytes;
+  pid_t pid, creator_pid, coord_pid;
+  char pid_str[11], buf[PATH_MAX], exe[PATH_MAX];
 
+  /* Remove stale coordinator socket if one exists. */
   if (access (XND_COORD_PATH, F_OK) == 0)
-    xnd_assert (unlink (XND_COORD_PATH) == 0);
+    if (unlink (XND_COORD_PATH) != 0)
+      xnd_panic ("Failed to unlink stale coordinator socket\n");
 
-  coord_pid = fork ();
-  switch (coord_pid)
+  /* Create socket pair so the child can send the coordinator's pid
+     to the current process, and set XND_COORD_PID=<pid>. */
+  xsocketpair (AF_UNIX, SOCK_STREAM, 0, sv);
+
+  /* creator_pid specifies the calling process, so the coordinator
+     knows the pid of the process that created it (which consider the
+     current process as the creator and not the intermediate child). */
+  creator_pid = getpid ();
+
+  /* Orphan the coordinator so it is not a child of the current
+     process, which is not aware of xnd's coordinator. */
+  pid = xfork ();
+  if (pid == 0)
     {
-    case -1:
-      {
-        xnd_error ("fork: %s\n", strerror (errno));
-        return -1;
-      }
-    case 0:
-      {
-        xnd_exe_dir (buf, sizeof (buf));
-        xnd_path_join (exe, PATH_MAX, buf, "xnd_coordinator");
+      xclose (sv[0]);
 
-        char *argv[] = { exe, NULL, NULL };
-        if (restarting)
-          argv[1] = XND_COORD_RESTART_FLAG;
+      coord_pid = xfork ();
+      if (coord_pid == 0)
+        {
+          /* To-be orphaned coordinator process. */
+          xclose (sv[1]);
 
-        if (execvp (argv[0], argv) != 0)
-          {
-            xnd_perror ("execvp");
-            exit (XND_EXIT_FAILURE);
-          }
+          /* Put the coordinator in its own session and process group. */
+          if (setsid () < 0)
+            {
+              xnd_perror ("setsid");
+              xnd_abort ();
+            }
 
-        unreachable ();
-      }
-    default:
-      break;
+          xnd_exe_dir (buf, sizeof (buf));
+          xnd_path_join (exe, PATH_MAX, buf, "xnd_coordinator");
+          snprintf (pid_str, sizeof (pid_str), "%d", creator_pid);
+
+          char *argv[] = { exe, pid_str, NULL, NULL };
+          if (at_restart)
+            argv[2] = XND_COORD_RESTART_FLAG;
+          if (execvp (argv[0], argv) != 0)
+            {
+              xnd_perror ("execvp");
+              xnd_abort ();
+            }
+
+          unreachable ();
+        }
+
+      /* Send the coordinator's pid to parent. */
+      bytes = writeall (sv[1], &coord_pid, sizeof (coord_pid));
+      xclose (sv[1]);
+
+      if (bytes != sizeof (coord_pid))
+        {
+          /* Kill the coordinator and exit non-zero. */
+          xkill (coord_pid, SIGKILL);
+          _exit (1);
+        }
+
+      _exit (0);
     }
 
-  snprintf (buf, sizeof (buf), "%d", coord_pid);
-  xnd_assert (setenv ("XND_COORD_PID", buf, 1) == 0);
+  xclose (sv[1]);
+  bytes = recv (sv[0], &coord_pid, sizeof (coord_pid), 0);
+  if (bytes != sizeof (coord_pid))
+    {
+      xclose (sv[0]);
+      xnd_panic ("Failed to receive coordinator pid\n");
+    }
+
+  xclose (sv[0]);
+  xwaitpid (pid, &status, 0);
+
+  /* Child must have exited with status of 0 if we were able to
+     receive the coordinator pid. */
+  xnd_assert (WIFEXITED (status) && WEXITSTATUS (status) == 0);
+
+  snprintf (pid_str, sizeof (pid_str), "%d", coord_pid);
+  xnd_assert (setenv ("XND_COORD_PID", pid_str, 1) == 0);
 
   return coord_pid;
+}
+
+pid_t
+spawn_coord_at_launch (void)
+{
+  return spawn_coordinator (false);
+}
+
+pid_t
+spawn_coord_at_restart (void)
+{
+  return spawn_coordinator (true);
 }
 
 pid_t

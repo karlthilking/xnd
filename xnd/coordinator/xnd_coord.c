@@ -1,16 +1,4 @@
 /* xnd_coord.c */
-#include "xnd/xnd.h"
-#include "common/time.h"
-#include "common/xthread.h"
-#include "xnd/ckptfile.h"
-#include "xnd/util/io.h"
-#include "xnd/util/env.h"
-#include "xnd/pid/pid_table_common.h"
-#include "proc_list.h"
-#include "xnd_coord.h"
-#include "xnd_coord_api.h"
-#include "xnd_coord_common.h"
-
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,6 +13,31 @@
 #include <sys/un.h>
 #include <sys/select.h>
 
+#include "xnd/xnd.h"
+#include "common/time.h"
+#include "common/xsignal.h"
+#include "common/xthread.h"
+#include "common/xunistd.h"
+#include "xnd/ckptfile.h"
+#include "xnd/util/io.h"
+#include "xnd/util/env.h"
+#include "xnd/pid/pid_table_common.h"
+#include "proc_list.h"
+#include "xnd_coord.h"
+#include "xnd_coord_api.h"
+#include "xnd_coord_common.h"
+
+/* Timeout when waiting for the initial coordinator client to connect. */
+#define COORD_INIT_CONN_TIMEOUT (5 * NSEC_PER_SEC)
+
+static inline bool ckpt_interval_used (void);
+static inline uint64_t ckpt_interval_nsec (void);
+static inline pid_t creator_pid (void);
+static bool proc_exited (struct proc *);
+static inline pid_t coord_next_virt_pid (void);
+static inline uint32_t coord_next_xnd_pid (void);
+
+static void coord_term_handler (int);
 static void coord_broadcast_msg (struct xnd_msg *);
 
 static struct proc_list *proc_list = NULL;
@@ -34,6 +47,18 @@ static struct coord_info coord_info = { .epoch = 0,
                                         .listen_fd = -1,
                                         .num_peers = 0,
                                         .ckpt_interval = 0 };
+static struct coord_info coord_info =
+  {
+    .next_virt_pid = INITIAL_VIRT_PID,
+    .next_xnd_pid = INITIAL_XND_PID,
+    .ckpt_interval = 0,
+    .num_peers = 0,
+    .epoch = 0,
+    .listen_sock = -1,
+    .creator_pid = 0,
+    .sock_dev = (dev_t) -1,
+    .sock_ino = (ino_t) -1,
+  };
 
 static inline bool
 ckpt_interval_used (void)
@@ -41,10 +66,16 @@ ckpt_interval_used (void)
   return (coord_info.ckpt_interval != 0);
 }
 
-static inline u64
+static inline uint64_t
 ckpt_interval_nsec (void)
 {
-  return (u64) coord_info.ckpt_interval * NSEC_PER_SEC;
+  return (uint64_t) coord_info.ckpt_interval * NSEC_PER_SEC;
+}
+
+static inline pid_t
+creator_pid (void)
+{
+  return coord_info.creator_pid;
 }
 
 static bool
@@ -105,25 +136,23 @@ coord_next_xnd_pid (void)
 void
 coord_work (void)
 {
-  pid_t ppid;
-  u64 now, deadline = 0, iter = 0;
   bool refresh_deadline = false;
+  uint64_t now, deadline = 0, iter = 0;
 
-  ppid = getppid ();
-  if (ppid == 1)
-    {
-      xnd_error ("coordinator orphaned\n");
-      coord_exit (COORD_EXIT_FAILURE);
-    }
-
+  /* Set timeout for how long the coordinator will wait for the first
+     client process to connect. If the timeout is exceeded, then it can be
+     assumed that the initial client process aborted/exited. */
+  now = clock_gettime_nsec_np (CLOCK_UPTIME_RAW);
+  deadline = now + COORD_INIT_CONN_TIMEOUT;
   do
     {
       coord_wait_for_connection ();
       if (proc_list->size != 0)
         break;
-      if (kill (ppid, 0) != 0 && errno == ESRCH)
+      if ((kill (creator_pid (), 0) < 0 && errno == ESRCH)
+          || (clock_gettime_nsec_np (CLOCK_UPTIME_RAW) >= deadline))
         {
-          xnd_error ("parent process bailed\n");
+          xnd_error ("Coordinator timeout waiting for first client\n");
           coord_exit (COORD_EXIT_FAILURE);
         }
     }
@@ -134,6 +163,8 @@ coord_work (void)
       now = clock_gettime_nsec_np (CLOCK_UPTIME_RAW);
       deadline = now + ckpt_interval_nsec ();
     }
+  else
+    deadline = 0;
 
   for (;;)
     {
@@ -150,17 +181,13 @@ coord_work (void)
       if (ckpt_interval_used ())
         {
           now = clock_gettime_nsec_np (CLOCK_UPTIME_RAW);
-          /*
-			 * If checkpoint interval was just set via
-			 * an xnd_command message to change the
-			 * checkpoint interval, then ckpt_interval_used()
-			 * returns true, but we need to initialize the
-			 * deadline before using it.
-			 */
+
+          /* If checkpoint interval was just set via an xnd_command
+             message to change the checkpoint interval, then
+             ckpt_interval_used() returns true, but we need to initialize
+             the deadline before using it. */
           if (deadline == 0)
-            {
-              refresh_deadline = true;
-            }
+            refresh_deadline = true;
           else if (now >= deadline)
             {
               coord_do_checkpoint ();
@@ -171,6 +198,7 @@ coord_work (void)
       if (proc_list->size > 0 && COORD_CHECK_HEARTBEAT (iter++))
         proc_list_filter (proc_list);
       if (proc_list->size == 0)
+        /* Exit once all clients have exited. */
         break;
     }
 }
@@ -179,6 +207,10 @@ void
 coord_init (void)
 {
   int fd, err;
+  int sock;
+  sigset_t mask, omask;
+  struct stat st;
+  struct sigaction act;
   struct sockaddr_un addr;
 
   uuid_generate (coord_info.xnd_uuid);
@@ -188,86 +220,111 @@ coord_init (void)
 
   fd = socket (AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0)
+  /* Block SIGTERM for the duration of coord_init. */
+  sigemptyset (&mask);
+  sigaddset (&mask, SIGTERM);
+  pthread_sigmask (SIG_BLOCK, &mask, &omask);
+
+  /* Setup handler for SIGTERM. */
+  sigfillset (&act.sa_mask);
+  act.sa_flags = 0;
+  act.sa_handler = coord_term_handler;
+  xsigaction (SIGTERM, &act, NULL);
+
+  if ((sock = socket (AF_UNIX, SOCK_STREAM, 0)) < 0)
     {
       xnd_error ("socket: %s\n", strerror (errno));
       coord_exit (COORD_EXIT_FAILURE);
     }
+
+  coord_info.listen_sock = sock;
 
   bzero (&addr, sizeof (addr));
   addr.sun_family = AF_UNIX;
   strncpy (addr.sun_path, XND_COORD_PATH, sizeof (addr.sun_path) - 1);
 
   xnd_assert (access (XND_COORD_PATH, F_OK) != 0);
-  err = bind (fd, (struct sockaddr *) &addr, sizeof (addr));
-  if (err != 0)
+  if (bind (sock, (struct sockaddr *) &addr, sizeof (addr)) < 0)
     {
       xnd_error ("bind: %s\n", strerror (errno));
       coord_exit (COORD_EXIT_FAILURE);
     }
 
-  err = listen (fd, COORD_MAX_PROC);
-  if (err != 0)
+  if (stat (XND_COORD_PATH, &st) < 0)
+    {
+      xnd_error ("stat %s: %s\n", XND_COORD_PATH, strerror (errno));
+      unlink (XND_COORD_PATH);
+      coord_exit (COORD_EXIT_FAILURE);
+    }
+
+  coord_info.sock_dev = st.st_dev;
+  coord_info.sock_ino = st.st_ino;
+
+  if (listen (sock, COORD_MAX_PROC) < 0)
     {
       xnd_error ("listen: %s\n", strerror (errno));
       coord_exit (COORD_EXIT_FAILURE);
     }
 
-  coord_info.listen_fd = fd;
   coord_info.ckpt_interval = env_get_ckpt_interval ();
 
   proc_list = proc_list_init ();
   pid_table_init ();
+  pthread_sigmask (SIG_SETMASK, &omask, NULL);
 }
 
 void
 coord_cleanup (void)
 {
-  proc_list_destroy (proc_list);
-  if (coord_info.listen_fd != -1)
-    {
-      if (close (coord_info.listen_fd) != 0)
-        xnd_perror ("close");
-    }
+  struct stat st;
 
-  if (access (XND_COORD_PATH, F_OK) == 0)
-    {
-      if (unlink (XND_COORD_PATH) != 0)
-        xnd_perror ("unlink");
-    }
+  if (proc_list != NULL)
+    proc_list_destroy (proc_list);
+
+  if (coord_info.listen_sock != -1)
+    xclose (coord_info.listen_sock);
+
+  if (coord_info.sock_dev != (dev_t) -1)
+    if (stat (XND_COORD_PATH, &st) != -1
+        && st.st_dev == coord_info.sock_dev
+        && st.st_ino == coord_info.sock_ino)
+      unlink (XND_COORD_PATH);
 }
 
-__noreturn void
+static void
+coord_term_handler (__unused int sig)
+{
+  struct stat st;
+  struct sigaction act;
+
+  /* Unlink XND_COORD_PATH before re-raising SIGTERM if the device and inode
+     number match the socket created in coord_init. */
+  if (coord_info.sock_dev != (dev_t) -1)
+    if (stat (XND_COORD_PATH, &st) != -1
+        && st.st_dev == coord_info.sock_dev
+        && st.st_ino == coord_info.sock_ino)
+      unlink (XND_COORD_PATH);
+
+  sigemptyset (&act.sa_mask);
+  act.sa_flags = 0;
+  act.sa_handler = SIG_DFL;
+  sigaction (SIGTERM, &act, NULL);
+
+  sigaddset (&act.sa_mask, SIGTERM);
+  pthread_sigmask (SIG_UNBLOCK, &act.sa_mask, NULL);
+  kill (getpid (), SIGTERM);
+
+  abort ();
+}
+
+__noreturn
+void
 coord_exit (int status)
 {
   coord_cleanup ();
   exit (status);
 
   unreachable ();
-}
-
-void
-coord_setup_handler (int sig)
-{
-  struct sigaction sa;
-
-  sigfillset (&sa.sa_mask);
-  sa.sa_flags = SA_RESETHAND;
-  sa.sa_handler = coord_handler;
-
-  if (sigaction (sig, &sa, NULL) != 0)
-    xnd_perror ("sigaction");
-}
-
-void
-coord_handler (int sig)
-{
-  struct proc *p;
-
-  proc_foreach (p, proc_list)
-    kill (p->real_pid, sig);
-
-  coord_cleanup ();
-  kill (getpid (), sig);
 }
 
 void
@@ -582,9 +639,9 @@ coord_wait_for_connection (void)
   struct proc *p;
   struct timeval tv = { 0, COORD_TIMEOUT_USEC };
 
-  nfds = coord_info.listen_fd + 1;
+  nfds = coord_info.listen_sock + 1;
   FD_ZERO (&set);
-  FD_SET (coord_info.listen_fd, &set);
+  FD_SET (coord_info.listen_sock, &set);
 
   if ((err = select (nfds, &set, NULL, NULL, &tv)) <= 0)
     {
@@ -593,7 +650,7 @@ coord_wait_for_connection (void)
       return;
     }
 
-  fd = accept (coord_info.listen_fd, NULL, NULL);
+  fd = accept (coord_info.listen_sock, NULL, NULL);
   if (fd < 0)
     {
       xnd_error ("accept: %s\n", strerror (errno));
@@ -1056,24 +1113,22 @@ found:
 void
 coord_do_restart (void)
 {
-  pid_t ppid;
   int total;
+  uint64_t now, deadline;
 
   TIMER_PUSH (Restart);
-  if ((ppid = getppid ()) == 1)
-    {
-      xnd_error ("Coordinator was orphaned unexpectedly\n");
-      coord_exit (COORD_EXIT_FAILURE);
-    }
 
+  now = clock_gettime_nsec_np (CLOCK_UPTIME_RAW);
+  deadline = now + COORD_INIT_CONN_TIMEOUT;
   do
     {
       coord_wait_for_connection ();
       if (proc_list->size != 0)
         break;
-      if (kill (ppid, 0) != 0 && errno == ESRCH)
+      if ((kill (creator_pid (), 0) < 0 && errno == ESRCH)
+          || (clock_gettime_nsec_np (CLOCK_UPTIME_RAW) >= deadline))
         {
-          xnd_error ("Restart process bailed\n");
+          xnd_error ("Coordinator timeout waiting for first client\n");
           coord_exit (COORD_EXIT_FAILURE);
         }
     }
@@ -1084,9 +1139,9 @@ coord_do_restart (void)
       coord_wait_for_connection ();
       if (proc_list->size == coord_info.num_peers)
         break;
-      if (kill (ppid, 0) != 0 && errno == ESRCH)
+      if (kill (creator_pid (), 0) < 0 && errno == ESRCH)
         {
-          xnd_error ("Restart process bailed\n");
+          xnd_error ("Restart process exited early\n");
           coord_exit (COORD_EXIT_FAILURE);
         }
     }
@@ -1105,15 +1160,6 @@ coord_do_restart (void)
     }
 
   TIMER_POP ();
-}
-
-bool
-coord_is_restart (int argc, char **argv)
-{
-  if (argc < 2 || strcmp (argv[1], XND_COORD_RESTART_FLAG))
-    return false;
-
-  return true;
 }
 
 void
@@ -1191,9 +1237,17 @@ coord_atfork (int fd, struct xnd_msg *parent_msg)
 int
 main (int argc, char *argv[])
 {
+  if (argc < 2)
+    {
+      xnd_error ("xnd_coordinator creator pid unspecified\n");
+      exit (COORD_EXIT_FAILURE);
+    }
+
+  coord_info.creator_pid = atoi (argv[1]);
   coord_init ();
 
-  if (coord_is_restart (argc, argv))
+  /* Check for XND_COORD_RESTART_FLAG. */
+  if (argc > 2 && strcmp (argv[2], XND_COORD_RESTART_FLAG) == 0)
     coord_do_restart ();
 
   coord_work ();

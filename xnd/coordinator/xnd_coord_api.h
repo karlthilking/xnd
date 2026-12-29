@@ -89,7 +89,9 @@ extern "C"
 {
 #endif /* __cplusplus */
 
-  pid_t launch_coordinator (bool);
+  pid_t spawn_coord_at_launch (void);
+  pid_t spawn_coord_at_restart (void);
+
   pid_t get_coord_pid (void);
 
   int connect_to_coord (bool cloexec);

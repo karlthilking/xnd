@@ -228,9 +228,11 @@ launch (int argc, char **argv)
   pid_t coord_pid;
 
   prepare_args (argc, argv, new_argv);
-  if ((coord_pid = launch_coordinator (false)) == -1)
+
+  coord_pid = spawn_coord_at_launch ();
+  if (coord_pid < 0)
     {
-      xnd_error ("Failed to launch coordinator\n");
+      xnd_error ("Failed to start coordinator\n");
       xnd_exit (XND_EXIT_FAILURE);
     }
 

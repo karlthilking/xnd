@@ -71,10 +71,6 @@ static int restore_parent_setup(void)
                 return -1;
         }
 
-        if (launch_coordinator(true) == -1) {
-                xnd_error("launch_coordinator() failed\n");
-                return -1;
-        }
 
         env_set_dyld_shared_region_private();
         return 0;
@@ -275,6 +271,12 @@ main(int argc, char *argv[])
 
 	restore_parent_setup();
 	info = new xnd_restart_info(ckptdir);
+  /* Launch the coordinator. */
+  if (spawn_coord_at_restart () < 0)
+    {
+      xnd_error ("Failed to spawn coordinator\n");
+      exit (XND_EXIT_FAILURE);
+    }
 
 	child = fork();
         switch (child) {

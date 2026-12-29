@@ -21,7 +21,7 @@
 #define COORD_EXIT_FAILURE 222
 
 #define COORD_TIMEOUT_USEC 10000
-#define COORD_TIMEOUT_NSEC COORD_TIMEOUT_USEC *NSEC_PER_USEC
+#define COORD_TIMEOUT_NSEC COORD_TIMEOUT_USEC * NSEC_PER_USEC
 
 #define COORD_HEARTBEAT_INTERVAL (16)
 #define COORD_CHECK_HEARTBEAT(iteration) \
@@ -30,12 +30,18 @@
 struct coord_info
 {
   uuid_t xnd_uuid;
-  u64 epoch;
+  xnd_id_t xnd_id;
   pid_t next_virt_pid;
-  u32 next_xnd_pid;
-  u32 num_peers;
-  int listen_fd;
+  uint32_t next_xnd_pid;
+
   int ckpt_interval;
+  uint32_t num_peers;
+  uint64_t epoch;
+
+  int listen_sock;
+  pid_t creator_pid;
+  dev_t sock_dev;
+  ino_t sock_ino;
 };
 
 enum coord_comm_type
@@ -51,8 +57,6 @@ void coord_init (void);
 void coord_cleanup (void);
 void coord_exit (int);
 
-void coord_setup_handler (int);
-void coord_handler (int);
 void coord_broadcast_kill (void);
 void coord_handle_command (int, struct xnd_msg *);
 void coord_handle_msg (int, struct xnd_msg *);
@@ -78,7 +82,6 @@ void coord_send_virt_to_real (int, struct xnd_msg *);
 void coord_send_real_to_virt (int, struct xnd_msg *);
 
 void coord_do_restart (void);
-bool coord_is_restart (int, char **);
 
 void coord_atfork (int, struct xnd_msg *);
 
