@@ -60,9 +60,8 @@ xnd_vm_next_region (struct xnd_vm_map *vmm, struct xnd_vm_region *region)
                                    (vm_region_recurse_info_t) &info,
                                    &count);
       if (kr != KERN_SUCCESS)
-        /* No more vm regions */
+        /* No remaining regions. */
         return false;
-
       if (info.is_submap)
         vmm->vmm_depth++;
     }

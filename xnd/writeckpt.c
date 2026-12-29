@@ -235,7 +235,7 @@ write_vm_region (int fd, struct xnd_vm_region *region)
   int npages, ret = 0;
   const mach_vm_size_t region_size = region->size;
 
-  if ((region->zero_filled = zerofill_region_p (region)))
+  if (region->zero_filled)
     {
       /* For zero-filled regions, serialize the xnd_vm_region struct
          only; No data has to be serialized. */

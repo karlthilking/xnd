@@ -179,6 +179,10 @@ vm_region_from_submap_info (const struct vm_region_submap_info_64 *info,
   region->pages_swapped_out = info->pages_swapped_out;
 
   region->file_backed = info->external_pager != 0;
+  /* Depends on pages_resident, pages_swapped_out, and file_backed
+     being set, so zero_filled must be computed after the dependent
+     fields have been initialized. */
+  region->zero_filled = zerofill_region_p (region);
 }
 
 #define VM_PROT_STRING    vm_prot_string
