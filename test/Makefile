@@ -40,7 +40,7 @@ TESTS := \
 DIRS = xnd xnd/synch support include test
 VPATH = $(addprefix $(XND-ROOT)/,$(DIRS))
 
-ALL = $(addprefix $(BUILD)/,$(TESTS))
+ALL = $(BUILD)/test-runner $(addprefix $(BUILD)/,$(TESTS))
 all: $(ALL)
 
 $(BUILD):
@@ -65,6 +65,10 @@ $(BUILD)/%.heat-diffusion.o: %.c | $(BUILD)
 $(BUILD)/02-heat-diffusion: $(heat-diffusion-OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) $(OMP-LDFLAGS) -o $@ $^
 
+test-runner-CFLAGS = $(CFLAGS) -DXND_ROOT=\"$(XND-ROOT)\" -DTEST_BIN=\"$(BUILD)\"
+$(BUILD)/test-runner: test-runner.c
+	$(CC) $(test-runner-CFLAGS) -o $@ $<
+
 $(BUILD)/%: %.hs | $(BUILD)
 	$(GHC) -o $@ $<
 
@@ -80,7 +84,7 @@ $(BUILD)/%: %.swift | $(BUILD)
 OBJS = $(workq-kevent-OBJS) $(heat-diffusion-OBJS)
 
 clean:
-	rm -f $(ALL) $(OBJS)
+	rm -f $(ALL) $(OBJS) *.o *.hi
 	rm -rf $(ALL:%=%.dSYM)
 	rm -rf *-checkpoints xnd.log __pycache__
 
