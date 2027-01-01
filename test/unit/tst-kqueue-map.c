@@ -16,10 +16,136 @@
 # define KQ_MAP_SIZE 256
 #endif
 
+static int test_kq_map_kqueue_id (void);
+static int test_kq_map_used (void);
 static int test_kq_map_update (void);
 static int test_kq_map_full (void);
 static int test_kq_map_update_noinsert (void);
 static int test_kq_map_basic (void);
+
+static inline uint32_t
+xor_shift_r (uint32_t k, uint32_t s)
+{
+  uint32_t x = k;
+  for (int i = 0; i * s < 32; i++)
+    x = k ^ (x >> s);
+  return x;
+}
+
+static inline uint32_t
+fmix32_r (uint32_t x)
+{
+  x = xor_shift_r (x, 16);
+  x *= 0x7ed1b41dU;
+  x = xor_shift_r (x, 13);
+  x *= 0xa5cb9243U;
+  x = xor_shift_r (x, 16);
+  return x;
+}
+
+/* Test kqueue map with kqueue_id_t keys. */
+static int
+test_kq_map_kqueue_id (void)
+{
+  kqueue_id_t id;
+  struct kq_map map;
+  struct xnd_kqueue *kq, *kqlist;
+
+  kqlist = xcalloc (KQ_MAP_SIZE, sizeof (*kqlist));
+  T_CHECK (kq_map_init (&map, KQ_MAP_SIZE) == 0);
+
+  for (size_t i = 0; i < KQ_MAP_SIZE; i++)
+    {
+      id = (kqueue_id_t) arc4random ();
+      kqlist[i].kq_handle.id = id;
+      T_CHECK (map.used_slots == i);
+      T_CHECK (kq_map_insert_id (&map, id, &kqlist[i]) == 0);
+    }
+
+  for (size_t i = 0; i < KQ_MAP_SIZE; i++)
+    {
+      id = kqlist[i].kq_handle.id;
+
+      /* Check that lookup returns 0 and returns the correct kqueue. */
+      T_CHECK (kq_map_lookup_id (&map, id, &kq) == 0);
+      T_CHECK (kq == &kqlist[i]);
+      T_CHECK (kq->kq_handle.id == id);
+
+      /* Calling kq_map_*_fd instead of kq_map_*_id should fail. */
+      T_CHECK (kq_map_lookup_fd (&map, id, &kq) != 0);
+      T_CHECK (kq_map_delete_fd (&map, id) != 0);
+
+      /* Update to the next kqueue, check lookup. */
+      T_CHECK (kq_map_update_id (&map, id, &kqlist[i + 1]) == 0);
+      T_CHECK (kq_map_lookup_id (&map, id, &kq) == 0);
+      T_CHECK (kq == &kqlist[i + 1]);
+
+      /* Delete. */
+      T_CHECK (kq_map_delete_id (&map, id) == 0);
+    }
+
+  T_CHECK (kq_map_free (&map) == 0);
+  T_CHECK (map.used_slots == 0);
+  T_CHECK (map.used_buckets == 0);
+
+  free (kqlist);
+  return 0;
+}
+
+/* Test kqueue map used_slots and used_buckets accounting. */
+static int
+test_kq_map_used (void)
+{
+  int kqfd;
+  struct kq_map map;
+  struct xnd_kqueue *kqlist;
+
+  kqlist = xcalloc (KQ_MAP_SIZE, sizeof (*kqlist));
+  T_CHECK (kq_map_init (&map, KQ_MAP_SIZE) == 0);
+  T_CHECK (map.total_buckets == KQ_MAP_SIZE);
+
+  T_CHECK (map.used_slots == 0);
+  T_CHECK (map.used_buckets == 0);
+
+  /* Insert all kqueue's with the a kqfd s.t. hash (kqfd) % n == i,
+     check that map.used_buckets == 1. */
+  for (size_t i = 0; i < 25; i++)
+    {
+      kqfd = fmix32_r (i * KQ_MAP_SIZE);
+      T_CHECK (map.used_slots == i);
+      T_CHECK (kq_map_insert_fd (&map, kqfd, &kqlist[i]) == 0);
+      T_CHECK (map.used_buckets == 1);
+    }
+
+  /* Delete entries one at a time, map.used_slots should be
+     decremented by 1 until map.used_slots == 0. map.used_buckets
+     should be equal to 1 until the last slot is deleted. */
+  for (size_t i = 0; i < 25; i++)
+    {
+      kqfd = fmix32_r (i * KQ_MAP_SIZE);
+      T_CHECK (map.used_buckets == 1);
+      T_CHECK (map.used_slots == 25 - i);
+      T_CHECK (kq_map_delete_fd (&map, kqfd) == 0);
+    }
+
+  /* map.used_slots and map.used_buckets should be zero. */
+  T_CHECK (map.used_slots == 0);
+  T_CHECK (map.used_buckets == 0);
+
+  /* Insert before calling kq_map_free. */
+  for (size_t i = 0; i < KQ_MAP_SIZE; i++)
+    {
+      kqfd = i;
+      T_CHECK (kq_map_insert_fd (&map, kqfd, &kqlist[i]) == 0);
+    }
+
+  T_CHECK (kq_map_free (&map) == 0);
+  T_CHECK (map.used_slots == 0);
+  T_CHECK (map.used_buckets == 0);
+
+  free (kqlist);
+  return 0;
+}
 
 static int
 test_kq_map_update (void)
@@ -161,6 +287,8 @@ do_test (void)
       SUBTEST_DECL (test_kq_map_update),
       SUBTEST_DECL (test_kq_map_full),
       SUBTEST_DECL (test_kq_map_update_noinsert),
+      SUBTEST_DECL (test_kq_map_used),
+      SUBTEST_DECL (test_kq_map_kqueue_id),
     };
 
   for (int i = 0; i < countof (tests); i++)

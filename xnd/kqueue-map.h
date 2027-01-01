@@ -40,7 +40,7 @@ struct kq_map
     kq_map_##op ((map), &__key, ##__VA_ARGS__); })
 #define kq_map_idop(op, map, kqid, ...)             \
   ({ kq_key_t __key;                                \
-    __key.type = KQ_KEY_FD;                         \
+    __key.type = KQ_KEY_ID;                         \
     __key.id = (kqueue_id_t) (kqid);                \
     kq_map_##op ((map), &__key, ##__VA_ARGS__); })
 
