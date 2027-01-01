@@ -16,7 +16,8 @@ ALL = \
 	tst-atomic \
 	tst-io \
 	tst-thread-port \
-	tst-xnd-sem
+	tst-xnd-sem \
+	tst-kqueue-map
 
 DIRS = xnd xnd/util xnd/platform xnd/synch
 VPATH = $(addprefix $(XND_ROOT)/,$(DIRS))
@@ -72,12 +73,19 @@ tst-xnd-sem: $(tst-xnd-sem-OBJS)
 	$(CC) $(tst-xnd-sem-FLAGS) -o $@ $^
 	dsymutil $@
 
+tst-kqueue-map-SRCS = tst-kqueue-map.c kqueue-map.c
+tst-kqueue-map-OBJS = $(tst-kqueue-map-SRCS:.c=.kqueue-map.o)
+tst-kqueue-map-FLAGS = $(CFLAGS) -O2 $(ASAN) $(UBSAN)
+%.kqueue-map.o: %.c
+	$(CC) $(tst-kqueue-map-FLAGS) -c $< -o $@
+tst-kqueue-map: $(tst-kqueue-map-OBJS)
+	$(CC) $(tst-kqueue-map-FLAGS) -o $@ $^
+	dsymutil $@
+
 clean:
 	rm -f $(ALL) *.o
 	rm -rf *.dSYM
 
 .DEFAULT: all
 .PHONY: all clean
-.INTERMEDIATE: \
-	$(tst-path-OBJS) $(tst-io-OBJS) $(tst-xnd-ulock-OBJS) \
-	$(tst-thread-port-OBJS)
+.INTERMEDIATE: $(foreach t,$(ALL),$($(t)-OBJS))
