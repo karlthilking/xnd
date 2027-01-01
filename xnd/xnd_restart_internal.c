@@ -64,9 +64,9 @@ restart (int fd)
       exit (XND_EXIT_FAILURE);
     }
 
-  if (strcmp (header.magic, XND_HEADER_MAGIC))
+  if (memcmp (header.magic, XND_HDR_MAGIC, XND_HDR_MAGIC_LEN) != 0)
     {
-      xnd_error ("Invalid checkpoint header (magic: %s)\n", header.magic);
+      xnd_error ("Invalid checkpoint header magic bytes\n");
       exit (XND_EXIT_FAILURE);
     }
 

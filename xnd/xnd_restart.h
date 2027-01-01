@@ -81,7 +81,7 @@ public:
   {
     int err, fd, dirfd;
     ssize_t bytes;
-    char ckptfile[XND_CKPTFILE_MAXLEN];
+    char ckpt_file[XND_CKPT_FILE_MAX];
 
     bzero (ckptpath, sizeof (ckptpath));
     sprintf (ckptpath, "%s/ckpt-%u.xnd", dir, id);
