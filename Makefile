@@ -18,13 +18,13 @@ VPATH := \
 	xnd/coordinator xnd/pid xnd/wrappers xnd/synch
 
 CFLAGS := \
-	-std=c17 -Wall -Wno-deprecated-declarations \
+	-std=c17 -Wall -Werror -Wno-deprecated-declarations \
 	-Wimplicit-fallthrough -D_XOPEN_SOURCE \
 	-DDEVELOPMENT=$(DEVELOPMENT) -DTIMING=$(TIMING) -DDEBUG=$(DEBUG) \
 	-g $(OPTFLAGS) -arch $(ARCH) -iquote . -iquote ./include
 
 CXXFLAGS := \
-	-std=c++20 -Wall -Wno-deprecated-declarations \
+	-std=c++20 -Wall -Werror -Wno-deprecated-declarations \
 	-Wimplicit-fallthrough -D_XOPEN_SOURCE \
 	-DDEVELOPMENT=$(DEVELOPMENT) -DTIMING=$(TIMING) -DDEBUG=$(DEBUG) \
 	-g $(OPTFLAGS) -arch $(ARCH) -iquote . -iquote ./include
@@ -261,10 +261,6 @@ test:
 	$(MAKE) -C test all
 
 clean:
-	rm -rf *.dSYM *-checkpoints
-	rm -f $(ALL) *.dylib *.o *.ckpt *.dat *.xnd
-	rm -f $(BUILD)/segpatch $(BUILD)/xrcc
-	rm -f $(BUILD)/xnd-restart.d
 	rm -rf $(ALL) *.dylib *.o *.ckpt *.dat *.dSYM
 	rm -f xnd_coordinator_v0 ~/.xnd/*.log
 	rm -f $(BUILD)/segpatch $(BUILD)/xrcc $(BUILD)/xnd-restart.d
