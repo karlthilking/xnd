@@ -5,7 +5,6 @@
 #include <mach/mach.h>
 #include <pthread.h>
 
-
 struct tport_tbl
 {
   uint64_t *tp_entries;
