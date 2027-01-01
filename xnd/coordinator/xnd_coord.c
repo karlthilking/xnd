@@ -5,7 +5,6 @@
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <uuid/uuid.h>
 #include <signal.h>
 #include <sys/time.h>
 #include <sys/socket.h>
@@ -14,6 +13,7 @@
 #include <sys/select.h>
 
 #include "xnd/xnd.h"
+#include "xnd/xnd-id.h"
 #include "common/time.h"
 #include "common/xsignal.h"
 #include "common/xthread.h"
@@ -41,14 +41,9 @@ static void coord_term_handler (int);
 static void coord_broadcast_msg (struct xnd_msg *);
 
 static struct proc_list *proc_list = NULL;
-static struct coord_info coord_info = { .epoch = 0,
-                                        .next_virt_pid = INITIAL_VIRT_PID,
-                                        .next_xnd_pid = INITIAL_XND_PID,
-                                        .listen_fd = -1,
-                                        .num_peers = 0,
-                                        .ckpt_interval = 0 };
 static struct coord_info coord_info =
   {
+    .xnd_id = {0},
     .next_virt_pid = INITIAL_VIRT_PID,
     .next_xnd_pid = INITIAL_XND_PID,
     .ckpt_interval = 0,
@@ -206,20 +201,14 @@ coord_work (void)
 void
 coord_init (void)
 {
-  int fd, err;
   int sock;
   sigset_t mask, omask;
   struct stat st;
   struct sigaction act;
   struct sockaddr_un addr;
 
-  uuid_generate (coord_info.xnd_uuid);
-  coord_setup_handler (SIGINT);
-  coord_setup_handler (SIGTERM);
-  coord_setup_handler (SIGQUIT);
+  xnd_id_generate (coord_info.xnd_id);
 
-  fd = socket (AF_UNIX, SOCK_STREAM, 0);
-  if (fd < 0)
   /* Block SIGTERM for the duration of coord_init. */
   sigemptyset (&mask);
   sigaddset (&mask, SIGTERM);
@@ -672,7 +661,7 @@ coord_wait_for_connection (void)
             coord_info.epoch = msg.epoch;
             coord_info.num_peers = msg.num_peers;
             coord_info.ckpt_interval = msg.ckpt_interval;
-            uuid_copy (coord_info.xnd_uuid, msg.xnd_uuid);
+            xnd_id_copy (coord_info.xnd_id, msg.xnd_id);
           }
         coord_connect_with_process_on_restart (fd, &msg);
         break;
@@ -814,7 +803,7 @@ coord_send_handshake (struct proc *p)
   msg.real_ppid = p->real_ppid;
   msg.virt_ppid = p->virt_ppid;
 
-  memcpy (msg.xnd_uuid, coord_info.xnd_uuid, sizeof (uuid_t));
+  xnd_id_copy (msg.xnd_id, coord_info.xnd_id);
   msg.xnd_pid = p->xnd_pid;
   msg.xnd_ppid = p->xnd_ppid;
   msg.xnd_pgid = p->xnd_pgid;
@@ -840,7 +829,7 @@ coord_write_ckpt_manifest (void)
     }
 
   err = xnd_ckptfile_write_manifest (coord_info.num_peers, min_xnd_pid,
-                                     max_xnd_pid, coord_info.xnd_uuid,
+                                     max_xnd_pid, coord_info.xnd_id,
                                      coord_info.epoch);
   if (err != 0)
     {
@@ -1000,7 +989,7 @@ coord_do_checkpoint (void)
          * directory, determine which processes are roots of their process
          * trees, and determine the number of total peers in the computation.
          */
-  err = xnd_ckptdir_create (coord_info.xnd_uuid, epoch);
+  err = xnd_ckptdir_create (coord_info.xnd_id, epoch);
   if (err != 0)
     {
       xnd_error ("Failed to create checkpoint directory\n");
@@ -1040,16 +1029,16 @@ coord_do_checkpoint (void)
          *  (consider making this configurable)
          */
   if (epoch != 0)
-    xnd_ckptdir_unlink (coord_info.xnd_uuid, epoch - 1);
+    xnd_ckptdir_unlink (coord_info.xnd_id, epoch - 1);
 
   coord_info.epoch++;
   TIMER_POP ();
 out:
   if (success)
     {
-      char base[XND_CKPTDIR_BASELEN];
-      char sub[XND_CKPTDIR_SUBLEN];
-      xnd_ckptdir_name (base, sub, coord_info.xnd_uuid, epoch);
+      char base[XND_CKPT_BASEDIR_MAX];
+      char sub[XND_CKPT_SUBDIR_MAX];
+      xnd_ckptdir_name (base, sub, coord_info.xnd_id, epoch);
       xnd_printf ("Checkpoint complete: %s/%s\n", base, sub);
     }
   else
@@ -1059,7 +1048,7 @@ out:
                  * Unlink contents and remove checkpoint directory
                  * if checkpoint files were not written successfully
                  */
-      xnd_ckptdir_unlink (coord_info.xnd_uuid, epoch);
+      xnd_ckptdir_unlink (coord_info.xnd_id, epoch);
     }
 
 sigmask_unblock:

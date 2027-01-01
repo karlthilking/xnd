@@ -14,7 +14,6 @@
 #include <string.h>
 #include <pthread.h>
 #include <errno.h>
-#include <uuid/uuid.h>
 #include <unistd.h>
 
 static bool oob_acquire_and_maybe_init (void);
@@ -28,7 +27,7 @@ extern pid_t _real_ppid;
 extern u32 xnd_pid;
 extern u32 xnd_ppid;
 extern u32 xnd_pgid;
-extern uuid_t xnd_uuid;
+extern xnd_id_t xnd_id;
 
 extern u32 num_peers;
 extern bool is_root_of_tree;
@@ -61,7 +60,7 @@ send_recv_coord_handshake (enum xnd_msghdr hdr)
       msg.xnd_pid = xnd_pid;
       msg.xnd_ppid = xnd_ppid;
       msg.xnd_pgid = xnd_pgid;
-      uuid_copy (msg.xnd_uuid, xnd_uuid);
+      xnd_id_copy (msg.xnd_id, xnd_id);
 
       msg.ckpt_interval = env_get_ckpt_interval ();
       msg.epoch = xnd_epoch;
@@ -99,7 +98,7 @@ send_recv_coord_handshake (enum xnd_msghdr hdr)
       xnd_pid = msg.xnd_pid;
       xnd_ppid = msg.xnd_ppid;
       xnd_pgid = msg.xnd_pgid;
-      uuid_copy (xnd_uuid, msg.xnd_uuid);
+      xnd_id_copy (xnd_id, msg.xnd_id);
     }
 }
 

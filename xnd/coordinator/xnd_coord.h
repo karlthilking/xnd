@@ -3,6 +3,7 @@
 #define XND_COORD_H
 
 #include "xnd/xnd.h"
+#include "xnd/xnd-id.h"
 #include "proc_list.h"
 #include "xnd_coord_api.h"
 
@@ -29,7 +30,6 @@
 
 struct coord_info
 {
-  uuid_t xnd_uuid;
   xnd_id_t xnd_id;
   pid_t next_virt_pid;
   uint32_t next_xnd_pid;

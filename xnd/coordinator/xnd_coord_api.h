@@ -3,8 +3,8 @@
 #define XND_COORD_API_H
 
 #include "xnd/xnd.h"
+#include "xnd/xnd-id.h"
 #include <sys/types.h>
-#include <uuid/uuid.h>
 
 #define XND_COORDINATOR        1
 #define XND_COORD_PATH         "xnd_coordinator_v0"
@@ -68,7 +68,7 @@ struct xnd_msg
   enum xnd_cmd cmd;
   enum xnd_coord_return ret;
 
-  uuid_t xnd_uuid;
+  xnd_id_t xnd_id;
   u32 xnd_pid;
   u32 xnd_ppid;
   u32 xnd_pgid;
