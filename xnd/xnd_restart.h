@@ -29,85 +29,66 @@ namespace xnd
 struct xnd_restart_info
 {
   struct xnd_manifest manifest;
-  char ckptdir[XND_CKPTDIR_MAXLEN];
+  char ckpt_dir[PATH_MAX];
   char restart[PATH_MAX];
 
-  xnd_restart_info (const char *dir) noexcept
+  xnd_restart_info (const char *dir, struct xnd_manifest *mf) noexcept
   {
-    int err;
-    char path[XND_MANIFEST_MAXLEN];
+    int rc;
 
-    strncpy (ckptdir, dir, XND_CKPTDIR_MAXLEN);
+    strlcpy (ckpt_dir, dir, sizeof (ckpt_dir));
 
-    err = xnd_exe_path_of (restart, sizeof (restart), XND_RESTART_BINARY);
-    if (err != 0)
+    rc = xnd_exe_path_of (restart, sizeof restart, XND_RESTART_BINARY);
+    if (rc != 0)
       {
-        xnd_error ("xnd_exe_path_of failed\n");
+        xnd_error ("xnd_exe_path_of error: %s\n", XND_RESTART_BINARY);
         exit (XND_EXIT_FAILURE);
       }
 
-    err = xnd_path_join (path, sizeof (path), ckptdir, XND_MANIFEST_NAME);
-    if (err != 0)
-      {
-        xnd_error ("xnd_path_join failed: %s/%s\n", ckptdir,
-                   XND_MANIFEST_NAME);
-        exit (XND_EXIT_FAILURE);
-      }
-
-    err = xnd_ckptfile_extract_manifest (path, &manifest);
-    if (err != 0)
-      {
-        xnd_error ("xnd_ckptfile_extract_manifest failed\n");
-        exit (XND_EXIT_FAILURE);
-      }
+    memcpy (&manifest, mf, sizeof (manifest));
   }
 
   ~xnd_restart_info (void) = default;
-
-  [[noreturn]] void process_targets (void) const noexcept;
+  void process_targets (void) const noexcept;
 };
 
 class xnd_restart_target
 {
 private:
   struct xnd_ckpt_header header;
-  char ckptpath[XND_CKPTPATH_MAXLEN];
+  char ckpt_path[PATH_MAX];
   u32 xnd_pid_;
 
 public:
   xnd_restart_target (void) = default;
 
-  xnd_restart_target (const char *dir, u32 id) noexcept : xnd_pid_ (id)
+  xnd_restart_target (const char *dir, uint32_t id) noexcept
+    : xnd_pid_ (id)
   {
-    int err, fd, dirfd;
+    int rc, fd, dir_fd;
     ssize_t bytes;
     char ckpt_file[XND_CKPT_FILE_MAX];
 
-    bzero (ckptpath, sizeof (ckptpath));
-    sprintf (ckptpath, "%s/ckpt-%u.xnd", dir, id);
-    snprintf (ckptfile, sizeof (ckptfile), "ckpt-%u.xnd", id);
+    xnd_ckptfile_name (ckpt_file, xnd_pid_);
+    rc = xnd_path_join (ckpt_path, sizeof ckpt_path, dir, ckpt_file);
+    xnd_assert (rc == 0);
 
-    dirfd = open (dir, O_DIRECTORY | O_RDONLY);
-    if (faccessat (dirfd, ckptfile, F_OK, 0) == 0)
+    if ((dir_fd = open (dir, O_DIRECTORY | O_RDONLY)) < 0)
       {
-        if ((fd = openat (dirfd, ckptfile, O_RDONLY)) < 0)
-          {
-            xnd_error ("openat: %s\n", strerror (errno));
-            exit (XND_EXIT_FAILURE);
-          }
+        xnd_error ("open %s: %s\n", dir, strerror (errno));
+        exit (XND_EXIT_FAILURE);
       }
-    else
+
+    /* If the checkpoint file was compressed, inflate before opening. */
+    if (xnd_compressed_ckpt_exists (dir_fd, xnd_pid_))
       {
-        err = xnd_decompress_ckpt (dirfd, ckptfile);
-        if (err != 0)
-          exit (XND_EXIT_FAILURE);
-        xnd_assert (faccessat (dirfd, ckptfile, F_OK, 0) == 0);
-        if ((fd = openat (dirfd, ckptfile, O_RDONLY)) < 0)
-          {
-            xnd_error ("openat: %s\n", strerror (errno));
-            exit (XND_EXIT_FAILURE);
-          }
+        rc = xnd_decompress_ckpt (dir_fd, ckpt_file);
+        xnd_assert (rc == 0);
       }
+
+    xnd_assert (xnd_ckptfile_exists (dir_fd, xnd_pid_));
+    if ((fd = xnd_ckptfile_openat (dir_fd, xnd_pid_)) < 0)
+      exit (XND_EXIT_FAILURE);
 
     bytes = readall (fd, &header, sizeof (header));
     if (bytes != sizeof (header))
@@ -115,7 +96,7 @@ public:
 
     xnd_assert (xnd_pid_ == header.xnd_pid);
     close (fd);
-    close (dirfd);
+    close (dir_fd);
   }
 
   [[noreturn]] void exec_restart (void) const noexcept;
@@ -126,7 +107,7 @@ public:
   auto
   path_to_ckpt (void) const noexcept -> char *
   {
-    return const_cast<char *> (ckptpath);
+    return const_cast<char *> (ckpt_path);
   }
 
   auto
@@ -169,6 +150,12 @@ public:
   xnd_pgid (void) const noexcept -> u32
   {
     return header.xnd_pgid;
+  }
+
+  auto
+  num_peers (void) const noexcept -> uint32_t
+  {
+    return header.num_peers;
   }
 
   auto

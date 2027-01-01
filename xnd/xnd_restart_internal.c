@@ -133,8 +133,8 @@ __noreturn
 int
 main (int argc, char *argv[])
 {
-  int fd;
-  const char *arg, *ckptfile = NULL;
+  int c, fd;
+  const char *ckpt_file = NULL;
   const struct xnd_error_ops ops =
     {
       .vdprintf = xnd_vdprintf,
@@ -145,38 +145,35 @@ main (int argc, char *argv[])
      routines to report errors. */
   xnd_error_set_io (&ops);
 
-#define shift() *(argc--, argv++)
-  shift ();
-  while (argc > 0)
-    {
-      arg = shift ();
-      if (strcmp (arg, "--pause") == 0)
-        /* Wait for a debugger to attach before restarting. */
+  while ((c = getopt (argc, argv, "pc:")) != -1)
+    switch (c)
+      {
+      case 'p':
         restart_pause = true;
-      else if (strstr (arg, ".xnd") != NULL)
-        ckptfile = arg;
-      else
-        {
-          xnd_error ("Unrecognized argument: %s\n", arg);
-          exit (XND_EXIT_FAILURE);
-        }
-    }
-#undef shift
+        break;
+      case 'c':
+        ckpt_file = optarg;
+        break;
+      case '?':
+        exit (XND_EXIT_FAILURE);
+      default:
+        xnd_error ("Unrecognized option: -%c\n", c);
+        exit (XND_EXIT_FAILURE);
+      }
 
-  if (ckptfile == NULL)
+  if (ckpt_file == NULL)
     {
-      xnd_error ("No checkpoint file specified\n");
+      xnd_error ("Checkpoint file missing\n");
       exit (XND_EXIT_FAILURE);
     }
 
-  fd = open (ckptfile, O_RDONLY);
-  if (fd < 0)
+  if ((fd = open (ckpt_file, O_RDONLY)) < 0)
     {
-      xnd_perror ("open");
+      xnd_error ("open %s: %s\n", ckpt_file, strerror (errno));
       exit (XND_EXIT_FAILURE);
     }
 
-  xnd_printf ("Restarting from %s (pid=%d)\n", ckptfile, getpid ());
+  xnd_printf ("Restarting from %s (pid %d)\n", ckpt_file, getpid ());
   jump (fd);
 
   unreachable ();
