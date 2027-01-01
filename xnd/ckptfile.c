@@ -17,63 +17,41 @@
 #include <time.h>
 #include <limits.h>
 #include <sys/stat.h>
-#include <uuid/uuid.h>
 
 extern mach_port_t task_self_trap (void);
 extern mach_port_t host_self_trap (void);
 
 void
-xnd_ckptpath_name (char *buf, uuid_t uuid, u64 epoch, u32 xnd_pid,
-                   bool use_zlib)
+xnd_ckptdir_name (char base[__atleast (XND_CKPT_BASEDIR_MAX)],
+                  char sub[__atleast (XND_CKPT_SUBDIR_MAX)],
+                  xnd_id_t id, uint64_t epoch)
 {
-  char uuid_str[37];
-  size_t len = XND_CKPTPATH_MAXLEN;
-
-  bzero (buf, len);
-  uuid_unparse (uuid, uuid_str);
-  snprintf (buf, len, XND_CKPTPATH_FMT, uuid_str, epoch, xnd_pid);
-
-  if (use_zlib)
-    strncat (buf, XND_COMPRESSED_SUFFIX, len - strlen (buf));
-}
-
-void
-xnd_ckptdir_name (char *basedir, char *subdir, const uuid_t uuid, u64 epoch)
-{
-  uuid_unparse (uuid, basedir);
-  strncat (basedir, "-checkpoints", sizeof ("-checkpoints"));
-  snprintf (subdir, XND_CKPTDIR_SUBLEN, "epoch-%llu", epoch);
+  snprintf (base, XND_CKPT_BASEDIR_MAX, XND_CKPT_BASEDIR_FMT, id);
+  snprintf (sub, XND_CKPT_SUBDIR_MAX, XND_CKPT_SUBDIR_FMT, epoch);
 }
 
 int
-xnd_ckptdir_create (uuid_t uuid, u64 epoch)
+xnd_ckptdir_create (xnd_id_t id, uint64_t epoch)
 {
-  int err, fd;
-  char base[XND_CKPTDIR_BASELEN];
-  char sub[XND_CKPTDIR_SUBLEN];
+  int fd;
+  char base[XND_CKPT_BASEDIR_MAX], sub[XND_CKPT_SUBDIR_MAX];
 
-  xnd_ckptdir_name (base, sub, uuid, epoch);
-  if (access (base, F_OK) != 0)
+  xnd_ckptdir_name (base, sub, id, epoch);
+  if (mkdir (base, 0755) < 0 && errno != EEXIST)
     {
-      err = mkdir (base, 0755);
-      if (err != 0)
-        {
-          xnd_error ("mkdir(%s): %s\n", base, strerror (errno));
-          return -1;
-        }
-    }
-
-  fd = open (base, O_DIRECTORY | O_RDONLY);
-  if (fd < 0)
-    {
-      xnd_error ("open(%s): %s\n", base, strerror (errno));
+      xnd_error ("mkdir %s: %s\n", base, strerror (errno));
       return -1;
     }
 
-  err = mkdirat (fd, sub, 0755);
-  if (err != 0)
+  if ((fd = open (base, O_RDONLY | O_DIRECTORY)) < 0)
     {
-      xnd_error ("mkdirat(%s): %s\n", sub, strerror (errno));
+      xnd_error ("open %s: %s\n", base, strerror (errno));
+      return -1;
+    }
+
+  if (mkdirat (fd, sub, 0755) < 0)
+    {
+      xnd_error ("mkdirat %s, %s: %s\n", base, sub, strerror (errno));
       close (fd);
       return -1;
     }
@@ -83,80 +61,198 @@ xnd_ckptdir_create (uuid_t uuid, u64 epoch)
 }
 
 int
-xnd_ckptdir_open (const uuid_t uuid, u64 epoch)
+xnd_ckptdir_open (xnd_id_t id, uint64_t epoch)
 {
-  int err, fd;
-  char base[XND_CKPTDIR_BASELEN], sub[XND_CKPTDIR_SUBLEN];
-  char path[PATH_MAX];
+  int rc, fd;
+  char ckpt_dir[XND_CKPT_DIR_MAX];
+  char base[XND_CKPT_BASEDIR_MAX], sub[XND_CKPT_SUBDIR_MAX];
 
-  xnd_ckptdir_name (base, sub, uuid, epoch);
-  err = xnd_path_join (path, sizeof (path), base, sub);
-  if (err != 0)
-    {
-      xnd_error ("xnd_path_join failed: %s + %s\n", base, sub);
-      return -1;
-    }
+  xnd_ckptdir_name (base, sub, id, epoch);
+  rc = xnd_path_join (ckpt_dir, sizeof ckpt_dir, base, sub);
+  xnd_assert (rc == 0);
 
-  fd = open (path, O_DIRECTORY | O_RDONLY);
-  if (fd < 0)
-    {
-      xnd_error ("open(%s): %s\n", path, strerror (errno));
-      return -1;
-    }
+  if ((fd = open (ckpt_dir, O_DIRECTORY | O_RDONLY)) < 0)
+    xnd_error ("open %s: %s\n", ckpt_dir, strerror (errno));
 
   return fd;
 }
 
 int
-xnd_ckptdir_unlink (const uuid_t uuid, u64 epoch)
+xnd_ckptdir_unlink (xnd_id_t id, uint64_t epoch)
 {
-  int err, dirfd;
+  int rc, dir_fd;
   DIR *dirp;
-  struct dirent *ent;
-  char base[XND_CKPTDIR_BASELEN];
-  char sub[XND_CKPTDIR_SUBLEN];
-  char path[XND_CKPTDIR_MAXLEN];
-  char buf[XND_CKPTDIR_MAXLEN + XND_CKPTFILE_MAXLEN];
+  struct dirent *d;
+  char base[XND_CKPT_BASEDIR_MAX];
+  char sub[XND_CKPT_SUBDIR_MAX];
+  char ckpt_dir[XND_CKPT_DIR_MAX];
 
-  xnd_ckptdir_name (base, sub, uuid, epoch);
-  err = xnd_path_join (path, sizeof (path), base, sub);
-  if (__xnd_unlikely (err != 0))
+  xnd_ckptdir_name (base, sub, id, epoch);
+  rc = xnd_path_join (ckpt_dir, sizeof ckpt_dir, base, sub);
+  xnd_assert (rc == 0);
+
+  /* Open inner checkpoint directory: xnd-<id>.d/ep-<epoch>.d */
+  if ((dirp = opendir (ckpt_dir)) == NULL)
     {
-      xnd_error ("xnd_path_join failed: %s/%s\n", base, sub);
+      xnd_error ("opendir %s: %s\n", ckpt_dir, strerror (errno));
+      return -1;
+    }
+  if ((dir_fd = dirfd (dirp)) < 0)
+    {
+      xnd_perror ("dirfd");
       return -1;
     }
 
-  dirp = opendir (path);
-  if (__xnd_unlikely (dirp == NULL))
+  /* Unlink all files within the innermost checkpoint directory. */
+  while ((d = readdir (dirp)) != NULL)
     {
-      xnd_error ("opendir(%s): %s\n", path, strerror (errno));
-      return -1;
-    }
-
-  while ((ent = readdir (dirp)))
-    {
-      if (strcmp (ent->d_name, ".") == 0 || strcmp (ent->d_name, "..") == 0)
+      if (strcmp (d->d_name, ".") == 0 || strcmp (d->d_name, "..") == 0)
         continue;
-      snprintf (buf, sizeof (buf), "%s/%s", path, ent->d_name);
-      if (__xnd_unlikely (unlink (buf) != 0))
+      /* Should be a checkpoint file or the xnd manifest file. */
+      if (unlinkat (dir_fd, d->d_name, 0) < 0)
         {
-          xnd_error ("unlink(%s): %s\n", buf, strerror (errno));
+          xnd_error ("unlinkat error: %s, %s\n", ckpt_dir, d->d_name);
+          closedir (dirp);
           return -1;
         }
     }
 
   closedir (dirp);
-  dirfd = open (base, O_DIRECTORY | O_RDONLY);
-  if (__xnd_unlikely (dirfd < 0))
+
+  /* Open top level checkpoint directory: xnd-<id>.d */
+  if ((dir_fd = open (base, O_DIRECTORY | O_RDONLY)) < 0)
     {
-      xnd_error ("open(%s): %s\n", path, strerror (errno));
+      xnd_error ("open %s: %s\n", base, strerror (errno));
       return -1;
     }
 
-  err = unlinkat (dirfd, sub, AT_REMOVEDIR);
-  if (__xnd_unlikely (err != 0))
+  /* Unlink innermost checkpoint directory from top level directory. */
+  if (unlinkat (dir_fd, sub, AT_REMOVEDIR) < 0)
     {
-      xnd_error ("unlinkat(%s): %s\n", sub, strerror (errno));
+      xnd_error ("unlinkat %s, %s: %s\n", base, sub, strerror (errno));
+      close (dir_fd);
+      return -1;
+    }
+
+  close (dir_fd);
+  return 0;
+}
+
+/* Verify that the given directory has a valid checkpoint manifest file
+   and that the directory's contents agree with the manifest. */
+int
+xnd_ckptdir_read_manifest (const char *dir, struct xnd_manifest *mf)
+{
+  int fd, dir_fd;
+  struct stat st;
+  struct xnd_manifest mf_buf;
+
+  if ((dir_fd = open (dir, O_DIRECTORY | O_RDONLY)) < 0)
+    return -1;
+
+  if ((fd = openat (dir_fd, XND_MF_NAME, O_RDONLY)) < 0)
+    {
+      /* No manifest file in the given directory. */
+      close (dir_fd);
+      return -1;
+    }
+  if (fstat (fd, &st) < 0)
+    {
+      close (fd);
+      close (dir_fd);
+      return -1;
+    }
+
+  /* Check that the first XND_MF_MAGIC_LEN bytes of the manifest
+     file match XND_MF_MAGIC. */
+  if (st.st_size != sizeof mf_buf
+      || readall (fd, &mf_buf, sizeof mf_buf) != sizeof mf_buf
+      || memcmp (mf_buf.magic, XND_MF_MAGIC, XND_MF_MAGIC_LEN) != 0)
+    {
+      close (fd);
+      close (dir_fd);
+      return -1;
+    }
+
+  close (fd);
+  if (mf_buf.entry_count == 0 || mf_buf.entry_count > XND_MF_ENTRY_MAX)
+    {
+      /* Manifest file is corrupt if entry_count is greater than
+         XND_MF_ENTRY_MAX. */
+      close (dir_fd);
+      return -1;
+    }
+
+  /* Check that each checkpoint entry recorded in the manifest file
+     exists in the checkpoint directory. */
+  for (uint32_t i = 0; i < mf_buf.entry_count; i++)
+    {
+      if (xnd_ckptfile_exists (dir_fd, mf_buf.xnd_pids[i])
+          || xnd_compressed_ckpt_exists (dir_fd, mf_buf.xnd_pids[i]))
+        continue;
+      else
+        {
+          close (dir_fd);
+          return -1;
+        }
+    }
+
+  close (dir_fd);
+  memcpy (mf, &mf_buf, sizeof mf_buf);
+  return 0;
+}
+
+int
+xnd_ckptfile_create (int dir_fd, char file[__atleast (XND_CKPT_FILE_MAX)])
+{
+  int fd, oflag = O_CREAT | O_WRONLY | O_EXCL;
+
+  if ((fd = openat (dir_fd, file, oflag, 0644)) < 0)
+    xnd_error ("openat %s: %s\n", file, strerror (errno));
+
+  return fd;
+}
+
+int
+xnd_ckptfile_openat (int dir_fd, uint32_t xnd_pid)
+{
+  int fd;
+  char ckpt_file[XND_CKPT_FILE_MAX];
+
+  snprintf (ckpt_file, XND_CKPT_FILE_MAX, XND_CKPT_FILE_FMT, xnd_pid);
+  if ((fd = openat (dir_fd, ckpt_file, O_RDONLY)) < 0)
+    xnd_error ("openat %s: %s\n", ckpt_file, strerror (errno));
+
+  return fd;
+}
+
+bool
+xnd_ckptfile_exists (int dir_fd, uint32_t xnd_pid)
+{
+  char ckpt_file[XND_CKPT_FILE_MAX];
+
+  snprintf (ckpt_file, XND_CKPT_FILE_MAX, XND_CKPT_FILE_FMT, xnd_pid);
+  return faccessat (dir_fd, ckpt_file, F_OK, 0) == 0;
+}
+
+bool
+xnd_compressed_ckpt_exists (int dir_fd, uint32_t xnd_pid)
+{
+  char ckpt_file[XND_CKPT_FILE_MAX];
+
+  snprintf (ckpt_file, XND_CKPT_FILE_MAX, XND_CKPT_FILE_Z_FMT, xnd_pid);
+  return faccessat (dir_fd, ckpt_file, F_OK, 0) == 0;
+}
+
+int
+xnd_ckptfile_unlinkat (int dir_fd, uint32_t xnd_pid)
+{
+  char ckpt_file[XND_CKPT_FILE_MAX];
+
+  snprintf (ckpt_file, XND_CKPT_FILE_MAX, XND_CKPT_FILE_FMT, xnd_pid);
+  if (unlinkat (dir_fd, ckpt_file, 0) < 0)
+    {
+      xnd_warn ("unlinkat %s: %s\n", ckpt_file, strerror (errno));
       return -1;
     }
 
@@ -164,169 +260,70 @@ xnd_ckptdir_unlink (const uuid_t uuid, u64 epoch)
 }
 
 int
-xnd_ckptfile_create (int dirfd, char *ckptfile)
-{
-  int fd;
-
-  fd = openat (dirfd, ckptfile, O_CREAT | O_EXCL | O_WRONLY, 0666);
-  if (fd < 0)
-    {
-      xnd_error ("openat: %s\n", strerror (errno));
-      return -1;
-    }
-
-  return fd;
-}
-
-int
-xnd_ckptfile_openat (int dirfd, u32 xnd_pid)
-{
-  int fd;
-  char buf[XND_CKPTFILE_MAXLEN];
-
-  snprintf (buf, sizeof (buf), XND_CKPTFILE_FMT, xnd_pid);
-  fd = openat (dirfd, buf, O_RDONLY);
-  if (fd < 0)
-    {
-      xnd_error ("openat: %s\n", strerror (errno));
-      return -1;
-    }
-
-  return fd;
-}
-
-bool
-xnd_ckptfile_exists (int dirfd, u32 xnd_pid)
-{
-  char buf[XND_CKPTFILE_MAXLEN];
-
-  snprintf (buf, sizeof (buf), XND_CKPTFILE_FMT, xnd_pid);
-  if (faccessat (dirfd, buf, F_OK, 0) == 0)
-    return true;
-
-  return false;
-}
-
-bool
-xnd_compressed_ckpt_exists (int dirfd, u32 xnd_pid)
-{
-  char buf[XND_CKPTFILE_MAXLEN];
-
-  snprintf (buf, sizeof (buf), XND_COMPRESSED_CKPT_FMT, xnd_pid);
-  if (faccessat (dirfd, buf, F_OK, 0) == 0)
-    return true;
-
-  return false;
-}
-
-int
-xnd_ckptfile_unlink (char *dir, u32 xnd_pid)
-{
-  int dirfd, ret = 0;
-  char buf[XND_CKPTFILE_MAXLEN];
-
-  dirfd = open (dir, O_DIRECTORY | O_RDONLY);
-  if (dirfd < 0)
-    {
-      xnd_error ("open(%s): %s\n", dir, strerror (errno));
-      return -1;
-    }
-
-  snprintf (buf, sizeof (buf), XND_CKPTFILE_FMT, xnd_pid);
-  if (unlinkat (dirfd, buf, 0) != 0)
-    {
-      xnd_warn ("unlinkat: %s\n", strerror (errno));
-      ret = -1;
-    }
-
-  close (dirfd);
-  return ret;
-}
-
-int
-xnd_ckptfile_unlinkat (int dirfd, u32 xnd_pid)
-{
-  char buf[XND_CKPTFILE_MAXLEN];
-
-  snprintf (buf, sizeof (buf), XND_CKPTFILE_FMT, xnd_pid);
-  if (unlinkat (dirfd, buf, 0) != 0)
-    {
-      xnd_warn ("unlinkat: %s\n", strerror (errno));
-      return -1;
-    }
-
-  return 0;
-}
-
-int
-xnd_ckptfile_create_manifest (int dirfd)
+xnd_ckptfile_create_manifest (int dir_fd)
 {
   int fd, oflag;
 
   oflag = O_CREAT | O_EXCL | O_WRONLY;
-  fd = openat (dirfd, XND_MANIFEST_NAME, oflag, 0666);
-  if (fd < 0)
-    {
-      xnd_error ("openat: %s\n", strerror (errno));
-      return -1;
-    }
+  if ((fd = openat (dir_fd, XND_MF_NAME, oflag, 0644)) < 0)
+    xnd_error ("openat %s: %s\n", XND_MF_NAME, strerror (errno));
 
   return fd;
 }
 
 int
-xnd_ckptfile_write_manifest (u32 total, u32 min_xnd_pid, u32 max_xnd_pid,
-                             const uuid_t uuid, u64 epoch)
+xnd_ckptfile_write_manifest (uint32_t nckpt, uint32_t min_xnd_pid,
+                             uint32_t max_xnd_pid, xnd_id_t id,
+                             uint64_t epoch)
 {
-  struct xnd_manifest manifest;
-  int dirfd = -1, fd = -1;
-  u32 id, count;
-  ssize_t bytes;
+  uint32_t count = 0;
+  int rc = 0, dir_fd = -1, fd = -1;
+  struct xnd_manifest mf = {0};
 
-  dirfd = xnd_ckptdir_open (uuid, epoch);
-  if (dirfd < 0)
+  if ((dir_fd = xnd_ckptdir_open (id, epoch)) < 0)
     {
       xnd_error ("Failed to open checkpoint directory\n");
-      goto fail;
+      return -1;
     }
 
-  fd = xnd_ckptfile_create_manifest (dirfd);
-  if (fd < 0)
+  if ((fd = xnd_ckptfile_create_manifest (dir_fd)) < 0)
     {
       xnd_error ("Failed to create checkpoint manifest\n");
-      goto fail;
+      rc = -1;
+      goto out;
     }
 
-  count = 0;
-  for (id = min_xnd_pid; id <= max_xnd_pid; id++)
-    if (xnd_ckptfile_exists (dirfd, id))
-      manifest.xnd_pids[count++] = id;
-    else if (xnd_compressed_ckpt_exists (dirfd, id))
-      manifest.xnd_pids[count++] = id;
+  /* Write magic bytes to start of manifest. */
+  memcpy (mf.magic, XND_MF_MAGIC, XND_MF_MAGIC_LEN);
 
-  if (count != total)
+  /* Find all checkpoints identified by xnd_pid to leave an entry for
+     in the manifest file. */
+  for (uint32_t i = min_xnd_pid; i <= max_xnd_pid; i++)
+    if (xnd_ckptfile_exists (dir_fd, i)
+        || xnd_compressed_ckpt_exists (dir_fd, i))
+      mf.xnd_pids[count++] = i;
+
+  if (count != nckpt)
     {
-      xnd_error ("Less checkpoint files than expected!\n");
-      goto fail;
+      xnd_error ("Expected %u checkpoints (got %u)\n", nckpt, count);
+      rc = -1;
+      goto out;
     }
 
-  manifest.entry_count = count;
-  bytes = writeall (fd, &manifest, sizeof (manifest));
-  if (bytes != sizeof (manifest))
+  mf.entry_count = count;
+  if (writeall (fd, &mf, sizeof mf) != sizeof mf)
     {
       xnd_error ("Failed to write checkpoint manifest\n");
-      goto fail;
+      rc = -1;
     }
 
-  close (dirfd);
-  close (fd);
-  return 0;
-fail:
-  if (dirfd != -1)
-    close (dirfd);
+ out:
+  if (dir_fd != -1)
+    close (dir_fd);
   if (fd != -1)
     close (fd);
-  return -1;
+
+  return rc;
 }
 
 int
@@ -335,10 +332,9 @@ xnd_ckptfile_extract_manifest (const char *path, struct xnd_manifest *manifest)
   ssize_t bytes;
   int fd = -1;
 
-  fd = open (path, O_RDONLY);
-  if (__xnd_unlikely (fd < 0))
+  if ((fd = open (path, O_RDONLY)) < 0)
     {
-      xnd_error ("open(%s): %s\n", path, strerror (errno));
+      xnd_error ("open %s: %s\n", path, strerror (errno));
       goto fail;
     }
 
@@ -348,116 +344,31 @@ xnd_ckptfile_extract_manifest (const char *path, struct xnd_manifest *manifest)
 
   close (fd);
   return 0;
+
 fail:
   if (fd != -1)
     close (fd);
+
   return -1;
 }
 
-/**
- * Path is of the form:
- *  <uuid>-checkpoints/epoch-<epoch>/ckpt-<xnd_pid>.pid
- *
- * xnd_ckptfile_parse will extract each bit of metadata from the
- * path to a checkpoint file (computation uuid, checkpoint epoch, and xnd_pid
- * of the process that generated the given checkpoint file)
- */
 int
-xnd_ckptfile_parse (const char *path, uuid_t uuid, u64 *epoch, u32 *xnd_pid)
+xnd_ckptfile_name (char buf[__atleast (XND_CKPT_FILE_MAX)], uint32_t xnd_pid)
 {
-  char uuid_str[37];
-  int err;
-  u64 ep;
-  u32 id;
-
-  strncpy (uuid_str, path, sizeof (uuid_str) - 1);
-  uuid_str[sizeof (uuid_str) - 1] = '\0';
-
-  err = uuid_parse (uuid_str, uuid);
-  if (err != 0)
-    {
-      xnd_error ("uuid_parse failed\n");
-      return -1;
-    }
-
-  const char *str = path + 36 + sizeof ("-checkpoints/");
-  err = sscanf (str, "epoch-%llu/ckpt-%u.xnd", &ep, &id);
-  if (err != 2)
-    {
-      xnd_error ("sscanf: %s\n", strerror (errno));
-      return -1;
-    }
-
-  *epoch = ep;
-  *xnd_pid = id;
+  snprintf (buf, XND_CKPT_FILE_MAX, XND_CKPT_FILE_FMT, xnd_pid);
   return 0;
 }
 
-int
-xnd_ckptfile_name (char *out, size_t outlen, u32 xnd_pid)
-{
-  /**
-         * Checkpoint file format:
-         *  ckpt-<xnd_pid>.xnd
-         */
-  if (outlen < XND_CKPTFILE_MAXLEN)
-    {
-      xnd_error ("Checkpoint file requires %zu bytes\n", XND_CKPTFILE_MAXLEN);
-      return -1;
-    }
-
-  snprintf (out, outlen, XND_CKPTFILE_FMT, xnd_pid);
-  return 0;
-}
-
-int
-xnd_ckptfile_extract_header (char *path, struct xnd_ckpt_header *hdr)
-{
-  int fd = -1;
-  ssize_t bytes;
-
-  if (fd < 0)
-    {
-      xnd_error ("open: %s\n", strerror (errno));
-      goto fail;
-    }
-
-  xnd_assert (hdr != NULL);
-  bytes = readall (fd, hdr, sizeof (*hdr));
-  if (bytes != sizeof (*hdr))
-    goto fail;
-
-  if (strcmp (hdr->magic, XND_HEADER_MAGIC))
-    {
-      xnd_error ("Invalid checkpoint image: %s\n", path);
-      goto fail;
-    }
-
-  close (fd);
-  return 0;
-fail:
-  if (fd != -1)
-    close (fd);
-  return -1;
-}
-
-/*
- * xnd_ckptfile_write_header:
- *  Write checkpoint header magic field, process identity fields,
- *  and mach port fields. xnd identity fields, region/entry counts,
- *  number of xnd peers, and process tree root indicator should be
- *  handled by the caller (xnd_lib.c:xnd_checkpoint).
- */
+/* Write checkpoint header magic, process identity fields, and mach port
+   information. Other xnd_ckpt_header fields should be handled by the
+   caller (xnd_lib.c:xnd_checkpoint). */
 void
 xnd_ckptfile_write_header (struct xnd_ckpt_header *header)
 {
-  int ret;
+  strcpy (header->magic, XND_HDR_MAGIC);
 
-  strcpy (header->magic, XND_HEADER_MAGIC);
-
-  ret = shared_cache_get_info (&header->shared_cache_info);
-  if (ret != 0)
-    xnd_panic ("shared_cache_get_info: %d\n", ret);
+  if (shared_cache_get_info (&header->shared_cache_info) != 0)
+    xnd_panic ("shared_cache_get_info error\n");
 
   header->pid = _real_getpid ();
   header->ppid = _real_getppid ();

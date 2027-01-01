@@ -40,7 +40,7 @@ __private_extern enum xnd_state libxnd_state = XND_UNINITIALIZED;
 __private_extern u32 xnd_pid;
 __private_extern u32 xnd_ppid;
 __private_extern u32 xnd_pgid;
-__private_extern uuid_t xnd_uuid;
+__private_extern xnd_id_t xnd_id;
 
 __private_extern u64 xnd_epoch = 0;
 __private_extern u32 num_peers = 0;
@@ -80,7 +80,7 @@ xnd_postcheckpoint (void)
 void
 xnd_postrestart_early (void)
 {
-  int dirfd;
+  int fd;
   uint64_t epoch;
 
   pthread_ptr_munge_restore ();
@@ -98,9 +98,8 @@ xnd_postrestart_early (void)
    */
   if (env_use_zlib_compression ())
     {
-      dirfd = xnd_ckptdir_open (xnd_uuid, epoch);
-      if (dirfd != -1)
-        xnd_ckptfile_unlinkat (dirfd, xnd_pid);
+      if ((fd = xnd_ckptdir_open (xnd_id, epoch)) != -1)
+        xnd_ckptfile_unlinkat (fd, xnd_pid);
     }
 }
 
@@ -133,7 +132,7 @@ xnd_checkpoint (ucontext_t *uctx)
   size_t entry_bufsize = 256, region_bufsize = 256;
 
   /* Initialize checkpoint header fields. */
-  uuid_copy (header.xnd_uuid, xnd_uuid);
+  xnd_id_copy (header.xnd_id, xnd_id);
   header.xnd_pid = xnd_pid;
   header.xnd_ppid = xnd_ppid;
   header.xnd_pgid = xnd_pgid;

@@ -4,8 +4,7 @@
 *.dSYM
 *.dat
 *.ckpt
-*.xnd
-*-checkpoints/
+xnd-*.d/
 *~
 \#*\#
 .\#*

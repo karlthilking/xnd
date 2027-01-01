@@ -119,7 +119,8 @@ xnd-coordinator-SRCS := \
         pid_table_common.cpp \
         proc_list.c \
         xnd_coord.c \
-	xnd_coord_common.c
+	xnd_coord_common.c \
+	xnd-id.c
 
 xnd-restart-SRCS := \
         xnd_restart.cpp \
@@ -264,7 +265,10 @@ clean:
 	rm -f $(ALL) *.dylib *.o *.ckpt *.dat *.xnd
 	rm -f $(BUILD)/segpatch $(BUILD)/xrcc
 	rm -f $(BUILD)/xnd-restart.d
+	rm -rf $(ALL) *.dylib *.o *.ckpt *.dat *.dSYM
 	rm -f xnd_coordinator_v0 ~/.xnd/*.log
+	rm -f $(BUILD)/segpatch $(BUILD)/xrcc $(BUILD)/xnd-restart.d
+	find -E . -regex '.*xnd-[0-9A-F]{8}\.d' -prune -exec rm -rf {} \;
 
 .PHONY: all clean test
 .INTERMEDIATE: \

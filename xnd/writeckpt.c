@@ -338,23 +338,22 @@ int
 write_ckpt (struct xnd_ckpt_header *header, enum xnd_ckpt_entry *entries,
             struct xnd_vm_region *regions, ucontext_t *uctx)
 {
-  int fd = -1, dirfd = -1;
+  int fd = -1, dir_fd = -1;
   ssize_t bytes;
   bool use_zlib;
-  char ckptfile[XND_CKPTFILE_MAXLEN];
+  char ckpt_file[XND_CKPT_FILE_MAX];
   struct xnd_vm_region *region = regions;
 
   use_zlib = env_use_zlib_compression ();
-  xnd_ckptfile_name (ckptfile, sizeof (ckptfile), xnd_pid);
-  dirfd = xnd_ckptdir_open (header->xnd_uuid, xnd_epoch);
-  if (dirfd < 0)
+  xnd_ckptfile_name (ckpt_file, xnd_pid);
+
+  if ((dir_fd = xnd_ckptdir_open (header->xnd_id, xnd_epoch)) < 0)
     {
       xnd_error ("Failed to open checkpoint directory\n");
       goto bad;
     }
 
-  fd = xnd_ckptfile_create (dirfd, ckptfile);
-  if (fd < 0)
+  if ((fd = xnd_ckptfile_create (dir_fd, ckpt_file)) < 0)
     {
       xnd_error ("Failed to create checkpoint file\n");
       goto bad;
@@ -398,15 +397,15 @@ write_ckpt (struct xnd_ckpt_header *header, enum xnd_ckpt_entry *entries,
 
   /* Compress checkpoint file if the option was specified. */
   if (use_zlib)
-    if (xnd_compress_ckpt (dirfd, ckptfile) != 0)
+    if (xnd_compress_ckpt (dir_fd, ckpt_file) != 0)
       goto bad;
 
-  close (dirfd);
+  close (dir_fd);
   close (fd);
   return 0;
 bad:
-  if (dirfd != -1)
-    close (dirfd);
+  if (dir_fd != -1)
+    close (dir_fd);
   if (fd != -1)
     close (fd);
   return -1;

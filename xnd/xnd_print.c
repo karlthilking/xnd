@@ -18,9 +18,9 @@
 #define MEGABYTES(bytes) (KILOBYTES (bytes) / 1024.0f)
 #define GIGABYTES(bytes) (MEGABYTES (bytes) / 1024.0f)
 
-#define ARG_IS_CKPT(arg) (strstr (arg, XND_CKPTFILE_SUFFIX) != NULL)
-#define ARG_IS_COMPRESSED_CKPT(arg) \
-  (strstr (arg, XND_COMPRESSED_SUFFIX) != NULL)
+#define ARG_IS_CKPT(arg)   (strstr (arg, XND_CKPT_SUFFIX) != NULL)
+#define ARG_IS_CKPT_Z(arg) (strstr (arg, XND_CKPT_Z_SUFFIX) != NULL)
+
 #define ARG_IS_ALL(arg)                    \
   (strncmp (arg, "-a", sizeof ("-a")) == 0 \
    || strncmp (arg, "--all", sizeof ("--all")) == 0)
@@ -139,7 +139,7 @@ static void print_checkpoint (int);
 int
 main (int argc, char *argv[])
 {
-  int dirfd = -1, fd = -1;
+  int dir_fd = -1, fd = -1;
   size_t len;
   char dir[PATH_MAX], ckpt[PATH_MAX], *str;
   bool compressed = false;
@@ -159,11 +159,10 @@ main (int argc, char *argv[])
       if (ARG_IS_CKPT (argv[0]))
         {
           strncpy (ckpt, argv[0], strlen (argv[0]) + 1);
-          if (ARG_IS_COMPRESSED_CKPT (ckpt))
+          if (ARG_IS_CKPT_Z (ckpt))
             {
               compressed = true;
-              str = strstr (ckpt, XND_COMPRESSED_SUFFIX);
-              *str = '\0';
+              *strstr (ckpt, XND_Z_SUFFIX) = '\x00';
             }
           break;
         }
@@ -199,36 +198,35 @@ main (int argc, char *argv[])
     }
   while (argc);
 
-  if (compressed)
+  xnd_path_dirname (dir, sizeof dir, ckpt);
+  if ((dir_fd = open (dir, O_RDONLY | O_DIRECTORY)) < 0)
     {
-      xnd_path_dirname (dir, sizeof (dir), ckpt);
-      dirfd = open (dir, O_RDONLY | O_DIRECTORY);
-      if (dirfd < 0)
-        {
-          xnd_error ("open(%s): %s\n", dir, strerror (errno));
-          goto bad;
-        }
-      if (xnd_decompress_ckpt (dirfd, ckpt) != 0)
-        {
-          xnd_error ("xnd_decompress_ckpt failed\n");
-          goto bad;
-        }
+      xnd_error ("open %s: %s\n", dir, strerror (errno));
+      goto bad;
     }
 
-  xnd_assert (access (ckpt, F_OK) == 0);
-  if ((fd = open (ckpt, O_RDONLY)) < 0)
+  str = xnd_path_basename_inplace (ckpt);
+  if (compressed && xnd_decompress_ckpt (dir_fd, str) != 0)
     {
-      xnd_error ("open(%s): %s\n", ckpt, strerror (errno));
+      xnd_error ("xnd_decompress_ckpt error: %s\n", str);
+      goto bad;
+    }
+
+  if ((fd = openat (dir_fd, str, O_RDONLY)) < 0)
+    {
+      xnd_error ("open %s: %s\n", str, strerror (errno));
       goto bad;
     }
 
   print_checkpoint (fd);
   exit (XND_EXIT_SUCCESS);
+
 bad:
   if (fd != -1)
     close (fd);
-  if (dirfd != -1)
-    close (dirfd);
+  if (dir_fd != -1)
+    close (dir_fd);
+
   exit (XND_EXIT_FAILURE);
 }
 
