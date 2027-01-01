@@ -601,6 +601,13 @@ workq_worker_restore (void)
       xnd_abort ();
     }
 
+  /* Set tsd[thread_self_key] = self before calling thread_restart.
+     The kernel passes the thread's pthread descriptor directly to
+     _pthread_wqthread when the kernel has the thread exit, so the
+     thread_self_key has to be set in the thread's current TLS for
+     thread_self_key's destructor to run on exit. */
+  xpthread_setspecific (thread_self_key, self);
+
   thread_restart (self);
   unreachable ();
 }
@@ -610,11 +617,19 @@ workq_worker_restore (void)
 static void
 workq_kevent_thread_restore (struct thread_info *self)
 {
+  /* Acquire the thread list lock before setting self->ti_wq_free = 0. */
   thread_list_acquire ();
-  xnd_assert (self->ti_wq_thread && self->ti_wq_free
-              && self->ti_wq_type == WQ_THREAD_KEVENT);
+
+  /* self should have ti_wq_thread = 1, ti_wq_free = 1, and
+     ti_wq_type == WQ_THREAD_KEVENT. */
+  xnd_assert (self->ti_wq_thread && self->ti_wq_free);
+  xnd_assert (self->ti_wq_type == WQ_THREAD_KEVENT);
+
   self->ti_wq_free = 0;
   thread_list_release ();
+
+  /* Set tsd[thread_self_key] = self (see workq_worker_restore). */
+  xpthread_setspecific (thread_self_key, self);
 
   xnd_sem_post (&workq.wq_sem_kevent_restore);
   thread_restart (self);
