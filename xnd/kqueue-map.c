@@ -1,40 +1,64 @@
 /* kqueue-map.c */
 #include <sys/queue.h>
-#include "common/murmur3.h"
 #include "kqueue-map.h"
 #include "kevent.h"
 
-static inline bool
-kq_key_equal (kq_key_t *a, kq_key_t *b)
+static inline struct xnd_kqueue *
+kq_bucket_find (struct kq_bucket *bucket, kqueue_id_t kqid)
 {
-  return a->type == KQ_KEY_FD
-    ? b->type == KQ_KEY_FD && a->fd == b->fd
-    : b->type == KQ_KEY_ID && a->id == b->id;
-}
+  struct xnd_kqueue *kq;
 
-static inline struct kq_map_slot *
-kq_bucket_find (struct kq_bucket *bucket, kq_key_t *key)
-{
-  struct kq_map_slot *slot;
-
-  TAILQ_FOREACH (slot, bucket, link)
-    if (kq_key_equal (&slot->key, key))
-      return slot;
+  TAILQ_FOREACH (kq, bucket, kq_link)
+    if (kq->kq_id == kqid)
+      return kq;
 
   return NULL;
 }
 
-static inline size_t
-kq_map_index (struct kq_map *map, kq_key_t *key)
+/* Double the allocation size of the kqueue map. Should be called if
+   the kqueue map load factor reaches 1. */
+static int
+kq_map_resize (struct kq_map *map)
 {
-  return key->type == KQ_KEY_FD
-    ? (size_t) fmix32 ((uint32_t) key->fd) % map->total_buckets
-    : (size_t) fmix64 (key->id) % map->total_buckets;
+  struct xnd_kqueue *kq;
+  struct kq_bucket *mem;
+  size_t index, size, osize = map->total_buckets;
+
+  size = osize * 2;
+  if (mem = malloc (size * sizeof (*mem)), mem == NULL)
+    return -1;
+  for (size_t i = 0; i < size; i++)
+    TAILQ_INIT (&mem[i]);
+
+  /* map->buckets = new allocation, mem = old allocation */
+  swap (map->buckets, mem);
+  map->used_buckets = 0;
+  map->total_buckets = size;
+
+  for (size_t i = 0; i < osize; i++)
+    while ((kq = TAILQ_FIRST (&mem[i])) != NULL)
+      {
+        /* Remove from old tailq. */
+        TAILQ_REMOVE (&mem[i], kq, kq_link);
+
+        /* Rehash key and insert into new tailq. Increment used_buckets
+           if the bucket is empty before insertion. */
+        index = kq_map_index (map, kq->kq_id);
+        if (TAILQ_EMPTY (&map->buckets[index]))
+          map->used_buckets++;
+        TAILQ_INSERT_TAIL (&map->buckets[index], kq, kq_link);
+      }
+
+  /* Free old allocation. */
+  free (mem);
+  return 0;
 }
 
 int
 kq_map_init (struct kq_map *map, size_t size)
 {
+  xnd_assert (size != 0);
+
   map->buckets = malloc (size * sizeof (struct kq_bucket));
   if (map->buckets == NULL)
     return -1;
@@ -52,93 +76,75 @@ kq_map_init (struct kq_map *map, size_t size)
 int
 kq_map_free (struct kq_map *map)
 {
-  struct kq_map_slot *slot, *next;
-
-  for (size_t i = 0; map->used_slots > 0; i++)
-    {
-      if (TAILQ_EMPTY (&map->buckets[i]))
-        continue;
-      map->used_buckets--;
-      TAILQ_FOREACH_SAFE (slot, &map->buckets[i], link, next)
-        {
-          free (slot);
-          map->used_slots--;
-        }
-    }
-
-  free (exchange (map->buckets, NULL));
+  map->used_slots = 0;
+  map->used_buckets = 0;
   map->total_buckets = 0;
+  free (exchange (map->buckets, NULL));
+
   return 0;
 }
 
 int
-kq_map_insert (struct kq_map *map, kq_key_t *key, struct xnd_kqueue *kq)
+kq_map_insert (struct kq_map *map, struct xnd_kqueue *kq)
 {
-  struct kq_map_slot *slot;
-  size_t index = kq_map_index (map, key);
+  size_t index;
 
-  slot = malloc (sizeof (*slot));
-  if (slot == NULL)
+  xnd_assert (map->total_buckets != 0);
+  xnd_assert (kq->kq_type == KQ_TYPE_WORKLOOP);
+
+  /* Check if key already exists. If so, return -1. */
+  index = kq_map_index (map, kq->kq_id);
+  if (kq_bucket_find (&map->buckets[index], kq->kq_id) != NULL)
     return -1;
 
-  slot->key = *key;
-  slot->kq = kq;
+  /* Resize if load factor >= 1. */
+  if (map->used_slots >= map->total_buckets)
+    if (kq_map_resize (map) == 0)
+      /* Recalculate index if resize was successful. */
+      index = kq_map_index (map, kq->kq_id);
 
   map->used_slots++;
   if (TAILQ_EMPTY (&map->buckets[index]))
     map->used_buckets++;
 
-  TAILQ_INSERT_TAIL (&map->buckets[index], slot, link);
+  TAILQ_INSERT_TAIL (&map->buckets[index], kq, kq_link);
   return 0;
 }
 
 int
-kq_map_update (struct kq_map *map, kq_key_t *key, struct xnd_kqueue *kq)
+kq_map_lookup (struct kq_map *map, kqueue_id_t kqid, struct xnd_kqueue **kqptr)
 {
-  struct kq_map_slot *slot;
-  size_t index = kq_map_index (map, key);
+  int ret = -1;
+  size_t index;
+  struct xnd_kqueue *kq = NULL;
 
-  if ((slot = kq_bucket_find (&map->buckets[index], key)) != NULL)
+  xnd_assert (map->total_buckets != 0);
+  index = kq_map_index (map, kqid);
+
+  if ((kq = kq_bucket_find (&map->buckets[index], kqid)) != NULL)
     {
-      slot->kq = kq;
-      return 0;
+      ret = 0;
+      *kqptr = kq;
     }
 
-  return -1;
+  return ret;
 }
 
 int
-kq_map_lookup (struct kq_map *map, kq_key_t *key, struct xnd_kqueue **kq)
+kq_map_delete (struct kq_map *map, struct xnd_kqueue *kq)
 {
-  struct kq_map_slot *slot;
-  size_t index = kq_map_index (map, key);
+  size_t index;
 
-  if ((slot = kq_bucket_find (&map->buckets[index], key)) != NULL)
-    {
-      *kq = slot->kq;
-      return 0;
-    }
+  xnd_assert (map->total_buckets != 0);
+  xnd_assert (kq->kq_type == KQ_TYPE_WORKLOOP);
 
-  return -1;
-}
+  index = kq_map_index (map, kq->kq_id);
+  xnd_assert (kq_bucket_find (&map->buckets[index], kq->kq_id) == kq);
 
-int
-kq_map_delete (struct kq_map *map, kq_key_t *key)
-{
-  struct kq_map_slot *slot;
-  size_t index = kq_map_index (map, key);
+  map->used_slots--;
+  TAILQ_REMOVE (&map->buckets[index], kq, kq_link);
+  if (TAILQ_EMPTY (&map->buckets[index]))
+    map->used_buckets--;
 
-  if ((slot = kq_bucket_find (&map->buckets[index], key)) != NULL)
-    {
-      TAILQ_REMOVE (&map->buckets[index], slot, link);
-      free (slot);
-
-      map->used_slots--;
-      if (TAILQ_EMPTY (&map->buckets[index]))
-        map->used_buckets--;
-
-      return 0;
-    }
-
-  return -1;
+  return 0;
 }

@@ -5,25 +5,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "common/murmur3.h"
 #include "kevent.h"
 
-typedef struct kq_key
-{
-  enum { KQ_KEY_FD, KQ_KEY_ID } type;
-  union
-  {
-    int fd;
-    kqueue_id_t id;
-  };
-} kq_key_t;
-
-struct kq_map_slot
-{
-  kq_key_t key;
-  struct xnd_kqueue *kq;
-  TAILQ_ENTRY (kq_map_slot) link;
-};
-TAILQ_HEAD (kq_bucket, kq_map_slot);
+TAILQ_HEAD (kq_bucket, xnd_kqueue);
 
 struct kq_map
 {
@@ -33,38 +18,71 @@ struct kq_map
   struct kq_bucket *buckets;
 };
 
-#define kq_map_fdop(op, map, kqfd, ...)             \
-  ({ kq_key_t __key;                                \
-    __key.type = KQ_KEY_FD;                         \
-    __key.fd = (int) (kqfd);                        \
-    kq_map_##op ((map), &__key, ##__VA_ARGS__); })
-#define kq_map_idop(op, map, kqid, ...)             \
-  ({ kq_key_t __key;                                \
-    __key.type = KQ_KEY_ID;                         \
-    __key.id = (kqueue_id_t) (kqid);                \
-    kq_map_##op ((map), &__key, ##__VA_ARGS__); })
+#define kq_map_foreach(kq, map)                 \
+  for ((kq) = kq_map_first ((map));             \
+       (kq) != NULL;                            \
+       (kq) = kq_map_next ((map), (kq)))
 
-#define kq_map_insert_fd(map, fd, kq) kq_map_fdop (insert, map, fd, kq)
-#define kq_map_insert_id(map, id, kq) kq_map_idop (insert, map, id, kq)
-
-#define kq_map_update_fd(map, fd, kq) kq_map_fdop (update, map, fd, kq)
-#define kq_map_update_id(map, id, kq) kq_map_idop (update, map, id, kq)
-
-#define kq_map_lookup_fd(map, fd, kq) kq_map_fdop (lookup, map, fd, kq)
-#define kq_map_lookup_id(map, id, kq) kq_map_idop (lookup, map, id, kq)
-
-#define kq_map_delete_fd(map, fd) kq_map_fdop (delete, map, fd)
-#define kq_map_delete_id(map, id) kq_map_idop (delete, map, id)
+/* kq_map_foreach_safe allows the kqueue iterator to be removed or freed
+   in the body of the loop. However, insertion (causing kq_map_resize) or
+   arbitrary deletion (kq_map_delete on another kqueue) are not safe. */
+#define kq_map_foreach_safe(kq, map, tmp)                       \
+  for ((kq) = kq_map_first ((map));                             \
+       (kq) != NULL && ((tmp) = kq_map_next ((map), (kq)), 1);  \
+       (kq) = (tmp))
 
 __BEGIN_DECLS
 
-int kq_map_init (struct kq_map *, size_t);
-int kq_map_free (struct kq_map *);
+__nonnull__ ((1))
+static inline size_t
+kq_map_index (struct kq_map *map, kqueue_id_t kqid)
+{
+  return fmix64 (kqid) % map->total_buckets;
+}
 
-int kq_map_insert (struct kq_map *, kq_key_t *, struct xnd_kqueue *);
-int kq_map_update (struct kq_map *, kq_key_t *, struct xnd_kqueue *);
-int kq_map_lookup (struct kq_map *, kq_key_t *, struct xnd_kqueue **);
-int kq_map_delete (struct kq_map *, kq_key_t *);
+__nonnull__ ((1))
+static inline struct xnd_kqueue *
+kq_map_first (struct kq_map *map)
+{
+  struct xnd_kqueue *kq;
+
+  for (size_t i = 0; i < map->total_buckets; i++)
+    if ((kq = TAILQ_FIRST (&map->buckets[i])) != NULL)
+      return kq;
+
+  return NULL;
+}
+
+__nonnull__ ((1, 2))
+static inline struct xnd_kqueue *
+kq_map_next (struct kq_map *map, struct xnd_kqueue *kq)
+{
+  size_t index;
+  struct xnd_kqueue *next;
+
+  if ((next = TAILQ_NEXT (kq, kq_link)) != NULL)
+    return next;
+
+  index = kq_map_index (map, kq->kq_id);
+  for (size_t i = index + 1; i < map->total_buckets; i++)
+    if ((next = TAILQ_FIRST (&map->buckets[i])) != NULL)
+      return next;
+
+  /* NULL if kq was the last element in the map. */
+  return NULL;
+}
+
+int kq_map_init (struct kq_map *, size_t)
+  __nonnull__ ((1));
+int kq_map_free (struct kq_map *)
+  __nonnull__ ((1));
+
+int kq_map_insert (struct kq_map *, struct xnd_kqueue *)
+  __nonnull__ ((1, 2));
+int kq_map_lookup (struct kq_map *, kqueue_id_t, struct xnd_kqueue **)
+  __nonnull__ ((1, 3));
+int kq_map_delete (struct kq_map *, struct xnd_kqueue *)
+  __nonnull__ ((1, 2));
 
 __END_DECLS
 

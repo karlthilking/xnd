@@ -85,7 +85,7 @@ static struct xnd_kqueue kq_workq =
   {
     .kq_klist = TAILQ_HEAD_INITIALIZER (kq_workq.kq_klist),
     .kq_lock = XND_ULOCK_INITIALIZER,
-    .kq_handle = { .fd = KQFD_WORKQ },
+    .kq_fd = KQFD_WORKQ,
     .kq_type = KQ_TYPE_WORKQ,
   };
 
@@ -406,7 +406,7 @@ kqueue_syscall (struct xnd_kqueue *kq, const struct kevent_qos_s *changes,
 {
   /* TODO: file kqueues and workloops */
   xnd_assert (kq->kq_type == KQ_TYPE_WORKQ);
-  return kevent_qos (kq->kq_handle.fd, changes, nchanges, events, nevents,
+  return kevent_qos (kq->kq_fd, changes, nchanges, events, nevents,
                      data_out, data_size, flags | KEVENT_FLAG_WORKQ);
 }
 

@@ -47,18 +47,17 @@ struct xnd_knote
 };
 TAILQ_HEAD (xnd_klist, xnd_knote);
 
-union xnd_kqueue_handle
-{
-  int fd;
-  kqueue_id_t id;
-};
-
 struct xnd_kqueue
 {
   struct xnd_klist kq_klist;
   struct xnd_ulock kq_lock;
-  union xnd_kqueue_handle kq_handle;
-  uint8_t kq_type;
+  union
+  {
+    int kq_fd;
+    kqueue_id_t kq_id;
+  };
+  uint8_t kq_type;                  /* WORKQ, FILE, or, WORKLOOP */
+  TAILQ_ENTRY (xnd_kqueue) kq_link; /* kq_map bucket linkage */
 };
 
 __nonnull__ ((1, 2))
